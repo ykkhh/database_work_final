@@ -199,5 +199,3 @@ node --test tests/predicate-guide-content.test.js
 ```
 
 Windows 下可在同一目录运行 `.\start-wsl1.ps1 -Action Test` 检查内核与 SQL 行为。修改 C++ 源码后先执行 `.\start-wsl1.ps1 -Action Build` 重新编译，再运行测试。更多配置和测试方法见[工作台说明](miniob-studio/README.md)。
-
-本文架构图和系统截图均取自《SenseDB 课程报告》图 1-1、图 2-1、图 3-1、图 3-3 和图 3-4。
