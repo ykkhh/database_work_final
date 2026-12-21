@@ -1,0 +1,29 @@
+-- echo View definition reflects changes to its source
+CREATE TABLE view_base (id INT, label CHAR(12), note INT NULL);
+INSERT INTO view_base VALUES (1,'one',10);
+INSERT INTO view_base VALUES (2,'two',NULL);
+CREATE VIEW v_live (ident, caption) AS SELECT b.id, b.label FROM view_base AS b WHERE b.id>1;
+SELECT * FROM v_live;
+UPDATE view_base SET label='renamed' WHERE id=2;
+SELECT v.caption AS current_caption FROM v_live AS v WHERE v.ident=2;
+CREATE VIEW v_nested AS SELECT * FROM v_live WHERE ident=2;
+SELECT * FROM v_nested;
+
+-- echo Writable single-table view uses base columns and view predicate
+UPDATE v_live SET caption='through_view';
+INSERT INTO v_live (caption, ident) VALUES ('three',3);
+-- sort SELECT * FROM view_base;
+DELETE FROM v_live WHERE ident=3;
+SELECT * FROM v_live;
+
+-- echo Aggregate and joined views
+CREATE VIEW v_count AS SELECT COUNT(*) AS total FROM view_base;
+SELECT * FROM v_count;
+UPDATE v_count SET total=9;
+CREATE VIEW v_join (left_label, right_label) AS SELECT l.label,r.label FROM view_base l JOIN view_base r ON l.id+1=r.id;
+SELECT * FROM v_join;
+
+-- echo Reject invalid definitions
+CREATE VIEW v_live AS SELECT id FROM view_base;
+CREATE VIEW v_bad(a) AS SELECT id,label FROM view_base;
+CREATE VIEW v_bad AS SELECT missing FROM view_base;

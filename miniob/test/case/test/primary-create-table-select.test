@@ -1,0 +1,24 @@
+-- echo Inferred and explicit schemas
+CREATE TABLE ctas_source (id INT, name CHAR(12), d DATE NULL);
+INSERT INTO ctas_source VALUES (1,'one','2020-02-29');
+INSERT INTO ctas_source VALUES (2,'two',NULL);
+CREATE TABLE ctas_copy AS SELECT id+10 AS copied_id, name, d FROM ctas_source;
+SELECT * FROM ctas_copy ORDER BY copied_id;
+CREATE TABLE ctas_explicit (k INT, label CHAR(12)) AS SELECT id,name FROM ctas_source WHERE id=2;
+SELECT * FROM ctas_explicit;
+CREATE TABLE ctas_empty AS SELECT * FROM ctas_source WHERE id=99;
+SELECT * FROM ctas_empty;
+
+-- echo The destination is independent of the source
+UPDATE ctas_source SET name='changed' WHERE id=1;
+SELECT * FROM ctas_copy WHERE copied_id=11;
+
+-- echo Failed conversion removes the incomplete table
+CREATE TABLE ctas_bad (k INT) AS SELECT name FROM ctas_source;
+CREATE TABLE ctas_bad (k INT);
+SELECT * FROM ctas_bad;
+CREATE TABLE ctas_wrong_count (k INT) AS SELECT * FROM ctas_source;
+
+-- echo Build a table from a literal query without FROM
+CREATE TABLE ctas_literal AS SELECT 7 AS id, 'value' AS label;
+SELECT * FROM ctas_literal;

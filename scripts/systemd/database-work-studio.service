@@ -1,0 +1,15 @@
+[Unit]
+Description=MiniOB Studio for database_work
+After=network.target database-work-observer.service
+Wants=database-work-observer.service
+
+[Service]
+Type=simple
+User=xhly
+Group=xhly
+ExecStart=/bin/bash /home/xhly/projects/database_work/scripts/run-studio-service.sh
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

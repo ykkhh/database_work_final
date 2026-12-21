@@ -1,0 +1,50 @@
+-- echo initialization
+CREATE TABLE unique_table(id int, col1 int, col2 int);
+INSERT INTO unique_table VALUES (1,1,1);
+
+-- echo 1. unique test
+CREATE UNIQUE INDEX index_id on unique_table(id);
+INSERT INTO unique_table VALUES (2,1,1);
+CREATE UNIQUE INDEX index_id on unique_table(id);
+INSERT INTO unique_table VALUES (3,2,1);
+INSERT INTO unique_table VALUES (1,2,1);
+
+-- echo 2. select
+-- sort SELECT * FROM unique_table;
+
+-- echo 3. Failed index creation can be retried
+CREATE TABLE existing_duplicates (row_id INT, code INT);
+INSERT INTO existing_duplicates VALUES (1,5);
+INSERT INTO existing_duplicates VALUES (2,5);
+CREATE UNIQUE INDEX uk_code ON existing_duplicates(code);
+DELETE FROM existing_duplicates WHERE row_id=2;
+CREATE UNIQUE INDEX uk_code ON existing_duplicates(code);
+INSERT INTO existing_duplicates VALUES (3,5);
+-- sort SELECT * FROM existing_duplicates;
+
+-- echo 4. Composite unique keys and update rollback
+CREATE TABLE compound_keys (id INT, a INT, b INT NULL);
+CREATE INDEX idx_row_id ON compound_keys(id);
+CREATE UNIQUE INDEX uk_ab ON compound_keys(a,b);
+INSERT INTO compound_keys VALUES (1,10,20);
+INSERT INTO compound_keys VALUES (2,10,21);
+INSERT INTO compound_keys VALUES (3,10,NULL);
+INSERT INTO compound_keys VALUES (4,10,NULL);
+UPDATE compound_keys SET id=id+100,b=99 WHERE id<=2;
+-- sort SELECT * FROM compound_keys;
+SELECT * FROM compound_keys WHERE id=101;
+INSERT INTO compound_keys VALUES (5,10,99);
+UPDATE compound_keys SET b=20 WHERE id=2;
+UPDATE compound_keys SET b=22 WHERE id=2;
+INSERT INTO compound_keys VALUES (6,10,22);
+INSERT INTO compound_keys VALUES (7,10,21);
+-- sort SELECT * FROM compound_keys;
+
+-- echo 5. Unique fixed-width character keys
+CREATE TABLE unique_chars (id INT, code CHAR(8));
+CREATE UNIQUE INDEX uk_char ON unique_chars(code);
+INSERT INTO unique_chars VALUES (1,'ab');
+INSERT INTO unique_chars VALUES (2,'ab');
+INSERT INTO unique_chars VALUES (3,'abcdefgh');
+INSERT INTO unique_chars VALUES (4,'abcdefgh');
+-- sort SELECT * FROM unique_chars;

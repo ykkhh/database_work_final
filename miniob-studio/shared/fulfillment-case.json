@@ -1,0 +1,17 @@
+{
+  "rule": "客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。",
+  "orders": [
+    {"id":"FR-2401","city":"杭州","amountCents":128800,"comment":"说好周二到，周五才送来。蛋糕错过了家人的生日。","delayComplaint":true},
+    {"id":"FR-2402","city":"成都","amountCents":96800,"comment":"冷链单一直显示在分拨中心，整整三天没动静，催了两次。","delayComplaint":true},
+    {"id":"FR-2403","city":"上海","amountCents":73500,"comment":"晚上下单第二天就收到了，外盒却压坏了一个角。","delayComplaint":false},
+    {"id":"FR-2404","city":"杭州","amountCents":86500,"comment":"承诺当天送达，结果周末两顿饭都吃完了货才进门。","delayComplaint":true},
+    {"id":"FR-2405","city":"南京","amountCents":59800,"comment":"快递按时到了，问客服怎么保存等了很久才回复。","delayComplaint":false},
+    {"id":"FR-2406","city":"成都","amountCents":112000,"comment":"物流比预计早了半天，冰袋也还冻着。","delayComplaint":false},
+    {"id":"FR-2407","city":"杭州","amountCents":65900,"comment":"出库后没有更新，等到周四才收到，远超结账时的承诺。","delayComplaint":true},
+    {"id":"FR-2408","city":"上海","amountCents":48900,"comment":"活动结束两天才送到，下次不敢再买了。","delayComplaint":true},
+    {"id":"FR-2409","city":"南京","amountCents":50000,"comment":"包裹比约定晚到一天。","delayComplaint":true},
+    {"id":"FR-2410","city":"成都","amountCents":78900,"comment":"说好赶在晚餐前，等到第二天午饭才送来。","delayComplaint":true},
+    {"id":"FR-2411","city":"上海","amountCents":134600,"comment":"起初担心会迟到，还好赶上了聚餐，配送很准时。","delayComplaint":false},
+    {"id":"FR-2412","city":"南京","amountCents":36800,"comment":"青菜很新鲜，份量也够。","delayComplaint":false}
+  ]
+}

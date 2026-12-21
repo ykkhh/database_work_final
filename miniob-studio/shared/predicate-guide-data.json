@@ -1,0 +1,2472 @@
+{
+  "schemaVersion": 1,
+  "checkedAt": "2026-12-12",
+  "source": {
+    "repository": "https://github.com/ykkhh/database_work",
+    "branch": "feature/studio-table-design",
+    "commit": "9f0c8b5a5395ced750891aab27d27a850316d7cc",
+    "note": "源码摘录和函数行号按修订包核对。GitHub 链接指向原压缩包的固定提交，改动过的文件另有标注。"
+  },
+  "overview": {
+    "title": "SEMANTIC_MATCH：从一条SQL到真实订单证据",
+    "summary": "以高金额订单中的配送延误投诉为例，连起可运行SQL、语法/执行/决策三层、真实调用链和逐文件实现。",
+    "keyPoints": [
+      "语法层识别语义AST，执行层提供独立批量算子，决策层由真实Cascades选择合法顺序、批宽与缓存。",
+      "模型只返回文本真假标签；订单号、金额、聚合和结果交付仍由数据库完成。",
+      "EXPLAIN是估计，SHOW SEMANTIC STATS是同连接实测，不能混为节省证据。"
+    ]
+  },
+  "setupSql": "CREATE TABLE studio_fulfillment_reviews (order_id CHAR(24), city CHAR(32), amount_cents INT, review_text CHAR(252), PRIMARY KEY (order_id));\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2401', '杭州', 128800, '说好周二到，周五才送来。蛋糕错过了家人的生日。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2402', '成都', 96800, '冷链单一直显示在分拨中心，整整三天没动静，催了两次。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2403', '上海', 73500, '晚上下单第二天就收到了，外盒却压坏了一个角。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2404', '杭州', 86500, '承诺当天送达，结果周末两顿饭都吃完了货才进门。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2405', '南京', 59800, '快递按时到了，问客服怎么保存等了很久才回复。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2406', '成都', 112000, '物流比预计早了半天，冰袋也还冻着。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2407', '杭州', 65900, '出库后没有更新，等到周四才收到，远超结账时的承诺。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2408', '上海', 48900, '活动结束两天才送到，下次不敢再买了。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2409', '南京', 50000, '包裹比约定晚到一天。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2410', '成都', 78900, '说好赶在晚餐前，等到第二天午饭才送来。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2411', '上海', 134600, '起初担心会迟到，还好赶上了聚餐，配送很准时。');\nINSERT INTO studio_fulfillment_reviews VALUES ('FR-2412', '南京', 36800, '青菜很新鲜，份量也够。');\nCREATE INDEX idx_studio_fulfillment_amount ON studio_fulfillment_reviews (amount_cents);\nANALYZE TABLE studio_fulfillment_reviews;",
+  "setupNotes": [
+    "只在新数据库或确认表不存在时执行；已有工作台教学表请跳过，不含DROP。",
+    "12笔订单来自fulfillment-case.json，均为合成教学数据；准备步骤不调用模型。",
+    "本教学页不自动执行SQL；标为paid的例子须明确运行才可能产生费用。",
+    "每例自设会话参数；目录CREATE例子是一次性创建，不覆盖既有版本。"
+  ],
+  "examples": [
+    {
+      "id": "inline-match",
+      "title": "01 内联语义：高金额配送延误投诉",
+      "purpose": "将难以用关键词准确表达的判断放进 WHERE，与金额条件组合。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "conditional",
+        "costNote": "缓存未命中的评价会提交给配置的模型服务，可能产生费用。输出额度不含输入 token。"
+      },
+      "sql": "SET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "order_id",
+          "city",
+          "amount_cents",
+          "review_text"
+        ],
+        "observations": [
+          "已有真实模型核查：12 笔教学订单经金额条件留下 9 笔，最终返回 FR-2401、FR-2402、FR-2404、FR-2407、FR-2410，共 5 笔、456900 分。",
+          "这些是 2026-12-11 保存的当次观察，不保证所有模型、批次和数据都得到相同判断。"
+        ],
+        "limits": []
+      },
+      "walkthrough": [
+        "金额单位是分：50000 分等于 500 元，严格大于会排除正好 500 元的 FR-2409。",
+        "规则排除包装破损、客服慢、按时到货及仅担心迟到。",
+        "模型只判定评价真假，订单号与金额仍来自数据库。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "named-definition",
+      "title": "02 命名口径：草稿、发布、版本",
+      "purpose": "将临时文字口径变为可追踪的版本，避免悄悄切换最新版。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。",
+        "guide_delivery_delay:1 尚不存在。重复演示请用新版本/新测试库；不能覆盖同名同版本。"
+      ],
+      "modelUse": {
+        "mode": "conditional",
+        "costNote": "缓存未命中的评价会提交给配置的模型服务，可能产生费用。输出额度不含输入 token。"
+      },
+      "sql": "CREATE SEMANTIC guide_delivery_delay VERSION 1\nAS '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。'\nPOSITIVE '说好周二到，周五才送来。蛋糕错过了家人的生日。'\nNEGATIVE '晚上下单第二天就收到了，外盒却压坏了一个角。'\nDRAFT;\nSHOW SEMANTIC DEFINITIONS;\nALTER SEMANTIC guide_delivery_delay VERSION 1 PUBLISHED;\nSET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '@guide_delivery_delay:1')\nORDER BY order_id;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "order_id",
+          "city",
+          "amount_cents",
+          "review_text"
+        ],
+        "observations": [
+          "已有真实模型核查：12 笔教学订单经金额条件留下 9 笔，最终返回 FR-2401、FR-2402、FR-2404、FR-2407、FR-2410，共 5 笔、456900 分。",
+          "这些是 2026-12-11 保存的当次观察，不保证所有模型、批次和数据都得到相同判断。"
+        ],
+        "limits": [
+          "CREATE/SHOW/ALTER 不调用模型，最后 SELECT 才可能调用。",
+          "发布是状态切换，不是角色审批；完整展开规则仍受 1024 字节上限。"
+        ]
+      },
+      "walkthrough": [
+        "CREATE 保存规则、正反例和 DRAFT 状态。",
+        "ALTER 发布指定版本。",
+        "绑定器解析 @guide_delivery_delay:1；版本身份进入完整规则及缓存键。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "explain-only",
+      "title": "03 EXPLAIN：只看计划不调用模型",
+      "purpose": "运行前查看顺序、批宽、缓存、成本与估计来源。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "none",
+        "costNote": "不应发出供应商推理请求；某些运行前检查仍会访问本机桥的模型身份接口。"
+      },
+      "sql": "SET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'auto';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nEXPLAIN SELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;",
+      "expected": {
+        "columns": [
+          "Query Plan"
+        ],
+        "observations": [
+          "返回含 SemanticDecision 和 SemanticFilter 的物理树。",
+          "显示 order、batch、cache、candidate_plans、expected_cost、risk_penalty、candidate_costs、先验/执行反馈来源。",
+          "EXPLAIN 只打印子计划，不打开语义子算子；也不会更新上一条语义执行统计。"
+        ],
+        "limits": [
+          "计划数字不是账单；无反馈时仍有明确标出的基数/选择率先验。",
+          "最高 12 种候选，合法性、额度和强制配置会减少候选数。"
+        ]
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "explain"
+      ]
+    },
+    {
+      "id": "same-session-stats",
+      "title": "04 同连接统计：实际发生了什么",
+      "purpose": "区分语义候选、提交行、批数、命中与最终筛选输出。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "conditional",
+        "costNote": "缓存未命中的评价会提交给配置的模型服务，可能产生费用。输出额度不含输入 token。"
+      },
+      "sql": "SET semantic_plan_order = 'sql_first';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nBEGIN;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSHOW SEMANTIC STATS;\nCOMMIT;",
+      "expected": {
+        "columns": [
+          "order_id",
+          "city",
+          "amount_cents",
+          "review_text"
+        ],
+        "observations": [
+          "已有真实模型核查：12 笔教学订单经金额条件留下 9 笔，最终返回 FR-2401、FR-2402、FR-2404、FR-2407、FR-2410，共 5 笔、456900 分。",
+          "这些是 2026-12-11 保存的当次观察，不保证所有模型、批次和数据都得到相同判断。"
+        ],
+        "limits": [
+          "SHOW 读取当前 Session 上一次语义执行，不能另开连接读取。",
+          "semantic_first 的 semantic_matches 可大于 emitted_rows；聚合后的结果行数也不等于筛选区 emitted_rows。",
+          "绑定/规划失败尚未 open 时，STATS 可能仍是上次或 idle，不保证显示这次失败。",
+          "默认 vacuous 事务不提供并发快照，演示时保持样表静态。"
+        ]
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "sql-first-batch",
+      "title": "05 普通条件先：批量冷执行",
+      "purpose": "先用金额和索引缩小输入，再批量判断文本。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "paid",
+        "costNote": "强制冷执行或刷新会提交评价并可能产生费用；输出 token 配额不是总 token 或费用上限。"
+      },
+      "sql": "SET semantic_plan_order = 'sql_first';\nSET semantic_batch_size = 16;\nSET semantic_cache = 'off';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "order_id",
+          "city",
+          "amount_cents",
+          "review_text"
+        ],
+        "observations": [
+          "教学样表中 9 条非 NULL 评价满足金额条件。",
+          "强制 batch=16、cache=off 时，这 9 条能装入一批；成功时 provider_rows=9、provider_calls=1。",
+          "已有真实对照最终为 5 笔、456900 分。"
+        ],
+        "limits": [
+          "off 不读也不写跨查询缓存，但同批相同文本仍会去重。",
+          "固定批宽用于实验；auto 才让优化器在合法候选中选择。"
+        ]
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "semantic-first-scalar",
+      "title": "06 真正基线：全表语义先、逐行",
+      "purpose": "让物理树实际先读全表评价，再筛金额。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "paid",
+        "costNote": "强制冷执行或刷新会提交评价并可能产生费用；输出 token 配额不是总 token 或费用上限。"
+      },
+      "sql": "SET semantic_plan_order = 'semantic_first';\nSET semantic_batch_size = 1;\nSET semantic_cache = 'off';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "order_id",
+          "city",
+          "amount_cents",
+          "review_text"
+        ],
+        "observations": [
+          "已有实测：12 条评价、12 次供应商调用；语义通过 7 条，再筛金额后返回 5 笔、456900 分。",
+          "这是真正的执行方式对照；只交换 AND 文本顺序不能形成逐行基线。"
+        ],
+        "limits": [
+          "只允许同类型字段/常量简单比较重排；受限 LIMIT 会拒绝。",
+          "两顺序仅在成功、确定的判定下讨论结果等价；语义先可先遇到本应被 SQL 排除的长文本或供应商错误。"
+        ]
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "reversed-and",
+      "title": "07 AND 反写：文字顺序不是计划顺序",
+      "purpose": "比较等价写法，而不是把它误当成有无优化器的实验。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "paid",
+        "costNote": "强制冷执行或刷新会提交评价并可能产生费用；输出 token 配额不是总 token 或费用上限。"
+      },
+      "sql": "SET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'off';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nEXPLAIN SELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSHOW SEMANTIC STATS;\nEXPLAIN SELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\n  AND amount_cents > 50000\nORDER BY order_id;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\n  AND amount_cents > 50000\nORDER BY order_id;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "order_id",
+          "city",
+          "amount_cents",
+          "review_text"
+        ],
+        "observations": [
+          "同一金额条件与语义规则，顺序由计划决定。",
+          "内核确定分类合约及已保存的真实模型对照验证过相同订单结果。"
+        ],
+        "limits": [
+          "执行两次冷查询，各自额度独立。反馈可能改变第二次计划，不能要求计划字符串完全一样。",
+          "若模型结果不同应展示差异，不得宣称等价提速。"
+        ]
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "warm-zero-budget",
+      "title": "08 缓存：刷新后零预算重跑",
+      "purpose": "先获得判定，再验证下一次查询能完全复用。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "paid",
+        "costNote": "强制冷执行或刷新会提交评价并可能产生费用；输出 token 配额不是总 token 或费用上限。"
+      },
+      "sql": "SET semantic_plan_order = 'sql_first';\nSET semantic_batch_size = 16;\nSET semantic_cache = 'refresh';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSHOW SEMANTIC STATS;\nSET semantic_plan_order = 'sql_first';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 0;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "order_id",
+          "city",
+          "amount_cents",
+          "review_text"
+        ],
+        "observations": [
+          "refresh 不读旧判定但成功后写入；第二轮应返回相同订单，cache_hits=9、provider_calls=0。",
+          "已有真实模型对照保存了 9 次缓存命中与 0 次供应商调用。"
+        ],
+        "limits": [
+          "两轮间保持同一进程、模型部署身份、库表列、规则字节与评价；缓存512项，驱逐也会造成未命中。",
+          "零预算不意味着免费调用模型；一旦未命中，应报 SEMANTIC_BUDGET_EXCEEDED。"
+        ]
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "budget-stop",
+      "title": "09 预算拒绝：冷查询零输出额度",
+      "purpose": "验证实际 dispatch 不让估计绕过硬配额。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。",
+        "本机模型桥需可访问并能返回部署身份；本例不会请求供应商推理。"
+      ],
+      "modelUse": {
+        "mode": "none",
+        "costNote": "不应发出供应商推理请求；某些运行前检查仍会访问本机桥的模型身份接口。"
+      },
+      "sql": "SET semantic_plan_order = 'sql_first';\nSET semantic_batch_size = 1;\nSET semantic_cache = 'off';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 0;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id, city, amount_cents, review_text\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nORDER BY order_id;",
+      "expected": {
+        "columns": [],
+        "observations": [
+          "返回 SEMANTIC_BUDGET_EXCEEDED，没有成功订单结果。",
+          "同连接随后手动 SHOW SEMANTIC STATS 可见 budget_exceeded 与 provider_calls=0。"
+        ],
+        "limits": [
+          "有些客户端遇错停止脚本，诊断 SHOW 应单独作为后续同连接操作。"
+        ],
+        "errorCode": "SEMANTIC_BUDGET_EXCEEDED"
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "return"
+      ]
+    },
+    {
+      "id": "limit-zero",
+      "title": "10 LIMIT 0：跳过语义输入",
+      "purpose": "请求零行时，不读取评价也不请求模型身份。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "none",
+        "costNote": "不应发出供应商推理请求；某些运行前检查仍会访问本机桥的模型身份接口。"
+      },
+      "sql": "SET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'off';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 0;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id FROM studio_fulfillment_reviews\nWHERE SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。') LIMIT 0;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "order_id"
+        ],
+        "observations": [
+          "只返回表头；candidates=0、provider_calls=0、model为空。",
+          "原主链回归覆盖 LIMIT 0，不应访问本机模型桥。"
+        ],
+        "limits": []
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "return"
+      ]
+    },
+    {
+      "id": "aggregate",
+      "title": "11 语义筛选之后由SQL聚合",
+      "purpose": "先决定哪些订单符合口径，再按城市 COUNT/SUM。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "conditional",
+        "costNote": "缓存未命中的评价会提交给配置的模型服务，可能产生费用。输出额度不含输入 token。"
+      },
+      "sql": "SET semantic_plan_order = 'sql_first';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT city, COUNT(*) AS complaint_orders, SUM(amount_cents) AS complaint_cents\nFROM studio_fulfillment_reviews\nWHERE amount_cents > 50000\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。')\nGROUP BY city\nORDER BY city;\nSHOW SEMANTIC STATS;",
+      "expected": {
+        "columns": [
+          "city",
+          "complaint_orders",
+          "complaint_cents"
+        ],
+        "observations": [
+          "按照已核查的5条标签：杭州3笔、281200分；成都2笔、175700分。",
+          "SUM/COUNT由SemanticFilter之后的普通聚合算子执行，不是再让模型总结金额。"
+        ],
+        "limits": [
+          "标签变化会改变聚合，保留原订单查询复核。",
+          "emitted_rows是语义选择区输出订单数，不是最终城市分组行数。"
+        ]
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo",
+        "execute",
+        "provider",
+        "return",
+        "feedback"
+      ]
+    },
+    {
+      "id": "error-or",
+      "title": "12 反例：OR中的语义谓词",
+      "purpose": "绑定阶段拒绝未实现的位置，模型不被调用。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "none",
+        "costNote": "不应发出供应商推理请求；某些运行前检查仍会访问本机桥的模型身份接口。"
+      },
+      "sql": "SET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id FROM studio_fulfillment_reviews\nWHERE SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。') OR amount_cents > 50000;",
+      "expected": {
+        "columns": [],
+        "observations": [
+          "绑定器返回UNSUPPORTED，未发模型请求。"
+        ],
+        "limits": [
+          "旧plain协议对此普通绑定错误可能只返回FAILURE；MySQL错误包包含UNSUPPORTED。"
+        ],
+        "errorCode": "UNSUPPORTED",
+        "plainProtocolFallback": "FAILURE"
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind"
+      ]
+    },
+    {
+      "id": "error-unsafe-order",
+      "title": "13 反例：带错误风险的算术强制交换",
+      "purpose": "不将除零等复杂条件随意放到模型调用之后。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "none",
+        "costNote": "不应发出供应商推理请求；某些运行前检查仍会访问本机桥的模型身份接口。"
+      },
+      "sql": "SET semantic_plan_order = 'semantic_first';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'off';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id FROM studio_fulfillment_reviews\nWHERE amount_cents / 0 > 1\n  AND SEMANTIC_MATCH(review_text, '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。');",
+      "expected": {
+        "columns": [],
+        "observations": [
+          "返回UNSUPPORTED，提示semantic_first只允许简单同类型比较及允许的LIMIT形态。",
+          "新决策合约验证拒绝发生在模型请求之前。"
+        ],
+        "limits": [],
+        "errorCode": "UNSUPPORTED"
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind",
+        "logical",
+        "memo"
+      ]
+    },
+    {
+      "id": "error-version-required",
+      "title": "14 反例：版本必须显式",
+      "purpose": "禁止自动挑选业务口径的最新版。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。"
+      ],
+      "modelUse": {
+        "mode": "none",
+        "costNote": "不应发出供应商推理请求；某些运行前检查仍会访问本机桥的模型身份接口。"
+      },
+      "sql": "SET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id FROM studio_fulfillment_reviews\nWHERE SEMANTIC_MATCH(review_text, '@guide_delivery_delay');",
+      "expected": {
+        "columns": [],
+        "observations": [
+          "返回SEMANTIC_VERSION_REQUIRED；该检查不依赖目录中是否已有某个版本。"
+        ],
+        "limits": [],
+        "errorCode": "SEMANTIC_VERSION_REQUIRED"
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind"
+      ]
+    },
+    {
+      "id": "error-draft",
+      "title": "15 反例：草稿不可用于查询",
+      "purpose": "发布状态在内核生效，不只靠页面禁用按钮。",
+      "prerequisites": [
+        "已连接本分支 observer，且已选择含 studio_fulfillment_reviews 的数据库。",
+        "新数据库可执行 setupSql；已有工作台教学表请跳过建表，不覆盖原数据。",
+        "同一示例内全部语句须在同一连接执行；不同示例不依赖前例的会话设置。",
+        "guide_delivery_draft_probe:1尚不存在；重复演示请用新版本/新测试库。"
+      ],
+      "modelUse": {
+        "mode": "none",
+        "costNote": "不应发出供应商推理请求；某些运行前检查仍会访问本机桥的模型身份接口。"
+      },
+      "sql": "CREATE SEMANTIC guide_delivery_draft_probe VERSION 1\nAS '客户明确抱怨送货晚于预期、等待过久或配送期间物流长期没有更新。排除仅提到包装破损、客服回复慢、到货及时或只担心会迟到的评价。'\nPOSITIVE '说好周二到，周五才送来。蛋糕错过了家人的生日。'\nNEGATIVE '晚上下单第二天就收到了，外盒却压坏了一个角。'\nDRAFT;\nSET semantic_plan_order = 'auto';\nSET semantic_batch_size = 0;\nSET semantic_cache = 'on';\nSET semantic_risk_weight = 1;\nSET semantic_budget_tokens = 8192;\nSET semantic_budget_rows = 16;\nSET semantic_budget_calls = 16;\nSELECT order_id FROM studio_fulfillment_reviews\nWHERE SEMANTIC_MATCH(review_text, '@guide_delivery_draft_probe:1');",
+      "expected": {
+        "columns": [],
+        "observations": [
+          "CREATE保存草稿，SELECT返回SEMANTIC_DEFINITION_UNPUBLISHED；未调用模型。"
+        ],
+        "limits": [],
+        "errorCode": "SEMANTIC_DEFINITION_UNPUBLISHED"
+      },
+      "walkthrough": [
+        "先区分金额条件与需要理解文本的语义条件。",
+        "物理顺序由计划决定，不由 AND 左右书写顺序决定。",
+        "数据库返回原订单字段；同连接 SHOW SEMANTIC STATS 用于核对实际调用。"
+      ],
+      "flowIds": [
+        "manual-entry",
+        "gateway",
+        "parse",
+        "bind"
+      ]
+    }
+  ],
+  "files": [
+    {
+      "id": "sql-editor",
+      "path": "miniob-studio/src/SqlEditor.vue",
+      "title": "直接手写SQL的编辑器",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "CodeMirror维护SQL文本，更新v-model，Ctrl/Command+Enter发出run事件，并暴露选区。",
+      "whyChanged": "用户可直接编写SEMANTIC_MATCH，不必使用专用业务按钮。",
+      "input": "modelValue或用户键入/选中SQL。",
+      "output": "update:modelValue、run事件及selection()文本。",
+      "functions": [
+        {
+          "name": "editor updateListener",
+          "line": 21,
+          "description": "编辑内容回写父组件。"
+        },
+        {
+          "name": "run keydown",
+          "line": 25,
+          "description": "快捷键触发run。"
+        },
+        {
+          "name": "selection",
+          "line": 46,
+          "description": "父组件可优先运行选中部分。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 21,
+        "code": "      EditorView.updateListener.of(update => {\n        if (update.docChanged) emit('update:modelValue', update.state.doc.toString())\n      }),\n      Prec.highest(EditorView.domEventHandlers({\n        keydown(event) {\n          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {\n            event.preventDefault()\n            emit('run')\n            return true\n          }\n          return false\n        },\n      })),"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/src/SqlEditor.vue#L21"
+    },
+    {
+      "id": "app-shell",
+      "path": "miniob-studio/src/App.vue",
+      "title": "手写SQL提交与结果接收",
+      "changeKind": "改造",
+      "tier": "support",
+      "role": "接收编辑器run，优先取选区否则全文，POST /api/query，并保存结果或诊断。",
+      "whyChanged": "SQL 编辑器和语义分析工作台共用数据库查询接口。",
+      "input": "tab.sql、选区、tab.database。",
+      "output": "{sql,database}请求，tab.result及执行历史。",
+      "functions": [
+        {
+          "name": "runQuery",
+          "line": 314,
+          "description": "选择选区或全文，调requestInto。"
+        },
+        {
+          "name": "requestInto",
+          "line": 279,
+          "description": "提交查询并记录结果/错误。"
+        },
+        {
+          "name": "api",
+          "line": 186,
+          "description": "fetch JSON请求。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 314,
+        "code": "function runQuery() {\n  const tab = active.value\n  if (tab.kind !== 'sql') return\n  const selection = editor.value?.selection?.()\n  const sql = selection?.trim() ? selection : tab.sql\n  if (!sql.trim()) return\n  resultMode.value = 'result'\n  void requestInto(tab, 'result', sql)\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/src/App.vue#L294",
+      "sourceNote": "这里显示修订包内的代码与行号。GitHub 链接定位到原压缩包中相同的函数，便于对照。"
+    },
+    {
+      "id": "sql-script",
+      "path": "miniob-studio/server/sql-script.js",
+      "title": "手写多语句脚本拆分与校验",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "识别引号/注释内分号，按真正语句分隔符拆脚本并保留行列位置。",
+      "whyChanged": "示例中的SET/SELECT/SHOW可在一个请求、一个连接顺序执行，不误切规则字符串。",
+      "input": "用户完整SQL脚本。",
+      "output": "最多200条{sql,line,column}语句；未闭合引号/不支持多VALUES立即报错。",
+      "functions": [
+        {
+          "name": "splitSqlScript",
+          "line": 1,
+          "description": "切分脚本和定位。"
+        },
+        {
+          "name": "validateStatement",
+          "line": 51,
+          "description": "拒绝MiniOB不支持的多行VALUES写法。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 22,
+        "code": "  for (const match of source.matchAll(tokens)) {\n    const token = match[0]\n    buffer += source.slice(offset, match.index)\n    offset = match.index + token.length\n    if (token === ';') {\n      pushStatement(true)\n      statementOffset = offset\n    } else if ([\"'\", '\"', '`', '/*'].includes(token)) {\n      const line = source.slice(0, match.index).split('\\n').length\n      throw Object.assign(new Error(`第 ${line} 行有未闭合的引号或注释。`), { status: 400 })\n    } else if (/^(--|#|\\/\\*)/.test(token)) {\n      buffer += token.replace(/[^\\r\\n]/g, ' ')\n    } else {\n      buffer += token"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/server/sql-script.js#L20"
+    },
+    {
+      "id": "query-builder",
+      "path": "miniob-studio/shared/semantic-query.js",
+      "title": "共享SQL生成器",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "校验字段映射、金额与口径；生成普通和反写SQL。",
+      "whyChanged": "让页面预览和执行使用同一受约束语句。",
+      "input": "{rule,minAmount,budgetTokens,source}，金额单位元。",
+      "output": "{sql,reversedSql,budgetSql,minCents,source}，数据库金额单位分。",
+      "functions": [
+        {
+          "name": "prepareSemanticQuery",
+          "line": 32,
+          "description": "金额、标识符和规则长度校验。"
+        },
+        {
+          "name": "quoteMiniobText",
+          "line": 26,
+          "description": "选择不会冲突的引号；混合两种英文引号则拒绝。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 56,
+        "code": "  const predicate = `SEMANTIC_MATCH(${comment}, ${quoteMiniobText(trimmed)})`\n  const ordinary = `${amountCents} > ${minCents}`\n  const prefix = `SELECT ${id}, ${city}, ${amountCents}, ${comment}\\nFROM ${table}\\nWHERE `\n  const sql = `${prefix}${ordinary}\\n  AND ${predicate}\\nORDER BY ${id};`\n  const reversedSql = `${prefix}${predicate}\\n  AND ${ordinary}\\nORDER BY ${id};`\n  return { sql, reversedSql, budgetSql: `SET semantic_budget_tokens = ${budgetTokens};`, source: fields, minCents, budgetTokens, rule: trimmed }\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/shared/semantic-query.js#L46"
+    },
+    {
+      "id": "workbench",
+      "path": "miniob-studio/src/SemanticWorkbench.vue",
+      "title": "业务页面入口与运行确认",
+      "changeKind": "改造",
+      "tier": "support",
+      "role": "管理研判规则、数据源、运行确认与实例结果。",
+      "whyChanged": "把业务口径、计划和订单证据放在同一操作路径。",
+      "input": "用户设置及plan/run/compare操作。",
+      "output": "POST /api/semantic/*参数与服务端结果展示。",
+      "functions": [
+        {
+          "name": "request",
+          "line": 264,
+          "description": "保存对应响应，失败不伪造成功。"
+        },
+        {
+          "name": "openRun",
+          "line": 316,
+          "description": "打开确认并预览读取范围。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 264,
+        "code": "async function request(kind) {\n  if (pending.value) return\n  const id = ++revision\n  pending.value = kind; error.value = ''; failure.value = null; notice.value = ''\n  if (kind === 'compare' || kind === 'sample') clearEvidence()\n  if (kind === 'sample') plan.value = null\n  try {\n    const payload = { database: props.database, ...(orderRule.value ? orderArgs(settings.value) : {}) }\n    const data = await post(kind, kind === 'sample' ? {database:props.database} : payload)\n    if (id !== revision) return\n    if (kind === 'sample') {"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/src/SemanticWorkbench.vue#L133",
+      "sourceNote": "这里显示修订包内的代码与行号。GitHub 链接定位到原压缩包中相同的函数，便于对照。"
+    },
+    {
+      "id": "fulfillment-api",
+      "path": "miniob-studio/server/fulfillment.js",
+      "title": "连接内编排SQL、订单和计量",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "验证单主键基础表；同连接执行SET/BEGIN/EXPLAIN/SELECT/STATS。",
+      "whyChanged": "避免把另一连接的统计、估计计划和订单误拼。",
+      "input": "业务查询参数及runBatch回调。",
+      "output": "{sql,plan,orders,stats,cities,durationMs}。",
+      "functions": [
+        {
+          "name": "fulfillmentQuery",
+          "line": 90,
+          "description": "单次查询编排。"
+        },
+        {
+          "name": "compareSemanticExecution",
+          "line": 142,
+          "description": "四轮对照、每轮16行16调用硬额度及源内容核对。"
+        },
+        {
+          "name": "readSemanticStats",
+          "line": 52,
+          "description": "校验并转换SHOW返回计量。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 100,
+        "code": "  const queries = [\n    budgetSql, 'BEGIN;',\n    `SELECT COUNT(*) FROM ${table};`,\n    `SELECT COUNT(*) FROM ${table} WHERE ${amountCents} > ${minCents};`,\n    'EXPLAIN ' + sql,\n    ...(runModel ? [sql, 'SHOW SEMANTIC STATS;'] : []), 'COMMIT;',\n  ]\n  const results = await runBatch(queries, { semanticSql: runModel ? sql : undefined })\n  const failed = results.find(result => result.error)\n  if (failed) {\n    const error = queryFailure(failed)"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/server/fulfillment.js#L100"
+    },
+    {
+      "id": "gateway",
+      "path": "miniob-studio/server/api.js",
+      "title": "mysql2网关与连接生命周期",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "同一连接顺序执行SQL，收集列/行/异常，处理事务与对照指纹。",
+      "whyChanged": "复用真实SQL协议，不在网关计算假的谓词答案。",
+      "input": "SQL数组、数据库、诊断选项。",
+      "output": "每语句columns/rows/duration或error；同连接Session状态保留。",
+      "functions": [
+        {
+          "name": "execute",
+          "line": 23,
+          "description": "处理字段、行、错误与显示上限。"
+        },
+        {
+          "name": "runStatements",
+          "line": 76,
+          "description": "顺序执行和资源清理。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 76,
+        "code": "async function runStatements(statements, database = 'sys', options = {}) {\n  const connection = mysql.createConnection({\n    ...(socketPath ? { socketPath } : { host, port }),\n    user: 'miniob',\n    connectTimeout: 3000,\n    rowsAsArray: true,\n    charset: 'UTF8_GENERAL_CI',\n    flags: '-LOCAL_FILES,-MULTI_STATEMENTS',\n  })\n  const results = []\n  const budget = { bytes: maxResultBytes }"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/server/api.js#L75"
+    },
+    {
+      "id": "mysql-protocol",
+      "path": "miniob/src/observer/net/mysql_communicator.cpp",
+      "title": "MySQL协议入口与结果包",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "COM_QUERY转为SessionEvent，结果输出列定义、行或错误。",
+      "whyChanged": "语义功能沿用数据库真实协议，不额外发明伪SQL入口。",
+      "input": "mysql2发来的SQL文本。",
+      "output": "SessionEvent.query及反向MySQL结果/错误包。",
+      "functions": [
+        {
+          "name": "read_event",
+          "line": 612,
+          "description": "解码请求。"
+        },
+        {
+          "name": "write_result",
+          "line": 739,
+          "description": "打开并输出SqlResult。"
+        },
+        {
+          "name": "write_state",
+          "line": 699,
+          "description": "把RC和state_string写入错误包。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 664,
+        "code": "  if (command_type == 0x03) {  // COM_QUERY，这是一个普通的文本请求\n    QueryPacket query_packet;\n    rc = decode_query_packet(buf, query_packet);\n    if (rc != RC::SUCCESS) {\n      LOG_WARN(\"failed to decode query packet. packet length=%ld, addr=%s, error=%s\", buf.size(), addr(), strrc(rc));\n      return rc;\n    }\n\n    LOG_TRACE(\"query command: %s\", query_packet.query.c_str());\n    if (query_packet.query.find(\"select @@version_comment\") != string::npos) {\n      bool need_disconnect;\n      return handle_version_comment(need_disconnect);\n    }\n\n    event = new SessionEvent(this);\n    event->set_query(query_packet.query);"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/net/mysql_communicator.cpp#L664"
+    },
+    {
+      "id": "session-pipeline",
+      "path": "miniob/src/observer/session/session_stage.cpp",
+      "title": "SQL阶段流水线",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "按parse→resolve→optimize→execute调度。",
+      "whyChanged": "语义谓词参与原数据库生命周期。",
+      "input": "SessionEvent和当前Db。",
+      "output": "SQLStageEvent携带AST、Stmt和物理算子。",
+      "functions": [
+        {
+          "name": "handle_sql",
+          "line": 80,
+          "description": "阶段错误立即停止。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 88,
+        "code": "  rc = parse_stage_.handle_request(sql_event);\n  if (OB_FAIL(rc)) {\n    LOG_TRACE(\"failed to do parse. rc=%s\", strrc(rc));\n    return rc;\n  }\n\n  rc = resolve_stage_.handle_request(sql_event);\n  if (OB_FAIL(rc)) {\n    LOG_TRACE(\"failed to do resolve. rc=%s\", strrc(rc));\n    return rc;\n  }\n\n  rc = optimize_stage_.handle_request(sql_event);\n  if (rc != RC::UNIMPLEMENTED && rc != RC::SUCCESS) {\n    LOG_TRACE(\"failed to do optimize. rc=%s\", strrc(rc));\n    return rc;\n  }"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/session/session_stage.cpp#L88"
+    },
+    {
+      "id": "parse-stage",
+      "path": "miniob/src/observer/sql/parser/parse_stage.cpp",
+      "title": "解析阶段与错误位置",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "运行parser，处理完整语法错误，交出ParsedSqlNode。",
+      "whyChanged": "语义语法必须经过统一检查。",
+      "input": "SQLStageEvent.sql。",
+      "output": "ParsedSqlResult.sql_nodes或带行列的SQL_SYNTAX。",
+      "functions": [
+        {
+          "name": "handle_request",
+          "line": 54,
+          "description": "调用parse并检查最后节点。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 61,
+        "code": "  ParsedSqlResult parsed_sql_result;\n\n  parse(sql.c_str(), &parsed_sql_result);\n  if (parsed_sql_result.sql_nodes().empty()) {\n    sql_result->set_return_code(RC::SUCCESS);\n    sql_result->set_state_string(\"\");\n    return RC::INTERNAL;\n  }\n\n  // The parser can reduce a valid prefix before it encounters an unexpected token.\n  const ParsedSqlNode &last_node = *parsed_sql_result.sql_nodes().back();\n  if (last_node.flag == SCF_ERROR) {\n    rc = RC::SQL_SYNTAX;\n    sql_result->set_return_code(rc);"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/parser/parse_stage.cpp#L61"
+    },
+    {
+      "id": "parse-entry",
+      "path": "miniob/src/observer/sql/parser/parse.cpp",
+      "title": "生成解析器调用桥",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "把parse交给Flex/Bison生成的sql_parse。",
+      "whyChanged": "此入口不判断自然语言，也不调用模型。",
+      "input": "const char* SQL与ParsedSqlResult*。",
+      "output": "sql_parse填入AST。",
+      "functions": [
+        {
+          "name": "parse",
+          "line": 34,
+          "description": "调用生成解析器。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 34,
+        "code": "RC parse(const char *st, ParsedSqlResult *sql_result)\n{\n  sql_parse(st, sql_result);\n  return RC::SUCCESS;\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/parser/parse.cpp#L34"
+    },
+    {
+      "id": "lexer",
+      "path": "miniob/src/observer/sql/parser/lex_sql.l",
+      "title": "词法：标识符和字符串",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "增加目录/统计关键字；SEMANTIC_MATCH仍按普通identifier进入语法规则。",
+      "whyChanged": "支持目录命令，同时保留普通字段和字符串词法。",
+      "input": "SQL字符流。",
+      "output": "IDENTIFIER、SSS、SEMANTIC、VERSION、PUBLISHED等token。",
+      "functions": [
+        {
+          "name": "semantic keywords",
+          "line": 107,
+          "description": "目录词法入口。"
+        },
+        {
+          "name": "string tokens",
+          "line": 192,
+          "description": "保留引号内容，语法动作再去引号。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 107,
+        "code": "SEMANTIC                                RETURN_IDENTIFIER(SEMANTIC, strdup(yytext));\nTOPK                                    RETURN_IDENTIFIER(TOPK, strdup(yytext));\nSTATS                                   RETURN_IDENTIFIER(STATS, strdup(yytext));\nVERSION                                 RETURN_IDENTIFIER(VERSION, strdup(yytext));\nPOSITIVE                                RETURN_IDENTIFIER(POSITIVE, strdup(yytext));\nNEGATIVE                                RETURN_IDENTIFIER(NEGATIVE, strdup(yytext));\nPUBLISHED                               RETURN_IDENTIFIER(PUBLISHED, strdup(yytext));\nDRAFT                                   RETURN_IDENTIFIER(DRAFT, strdup(yytext));\nDEFINITIONS                             RETURN_IDENTIFIER(DEFINITIONS, strdup(yytext));\nSYNC                                    RETURN_TOKEN(SYNC);"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/parser/lex_sql.l#L107"
+    },
+    {
+      "id": "grammar",
+      "path": "miniob/src/observer/sql/parser/yacc_sql.y",
+      "title": "语法：构造语义AST与目录命令",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "condition中识别SEMANTIC_MATCH；另解析目录CREATE/ALTER/SHOW。",
+      "whyChanged": "让内核知道这是需要独立计划的谓词。",
+      "input": "identifier(field,quoted_rule) token。",
+      "output": "SemanticMatchExpr或新的SCF目录/统计节点。",
+      "functions": [
+        {
+          "name": "semantic condition",
+          "line": 920,
+          "description": "名字必须是semantic_match，参数为列引用和字符串。"
+        },
+        {
+          "name": "definition grammar",
+          "line": 403,
+          "description": "解析版本、规则、正反例与状态。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 920,
+        "code": "    | identifier LBRACE rel_attr COMMA SSS RBRACE\n    {\n      if (strcasecmp($1, \"semantic_match\") != 0) {\n        delete $3;\n        yyerror(&@1, sql_string, sql_result, scanner, \"Unknown two-argument predicate\");\n        YYERROR;\n      }\n      string rule($5 + 1, strlen($5) - 2);\n      auto field = make_unique<UnboundFieldExpr>($3->relation_name, $3->attribute_name);\n      delete $3;\n      $$ = new SemanticMatchExpr(std::move(field), std::move(rule));\n    }"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/parser/yacc_sql.y#L918"
+    },
+    {
+      "id": "parse-definitions",
+      "path": "miniob/src/observer/sql/parser/parse_defs.h",
+      "title": "目录AST数据载体",
+      "changeKind": "改造",
+      "tier": "support",
+      "role": "保存name/version/rule/正反例/published。",
+      "whyChanged": "解析结果必须结构化传到绑定及执行。",
+      "input": "语法动作填入的数据。",
+      "output": "SemanticDefinitionSqlNode和新增SCF标志。",
+      "functions": [
+        {
+          "name": "SemanticDefinitionSqlNode",
+          "line": 302,
+          "description": "承载尚未执行的定义。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 302,
+        "code": "struct SemanticDefinitionSqlNode\n{\n  string name;\n  int version = 0;\n  string rule;\n  string positive_example;\n  string negative_example;\n  bool published = false;\n};\n"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/parser/parse_defs.h#L302"
+    },
+    {
+      "id": "semantic-expression",
+      "path": "miniob/src/observer/sql/expr/semantic_match_expr.h",
+      "title": "语义表达式标记",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "保存列和规则，类型布尔；普通get_value明确拒绝。",
+      "whyChanged": "防止模型调用落入普通逐行表达式。",
+      "input": "未绑定列Expression与rule。",
+      "output": "ExprType::SEMANTIC_MATCH，等待专门提取。",
+      "functions": [
+        {
+          "name": "SemanticMatchExpr",
+          "line": 5,
+          "description": "构造复制标记，get_value返回UNSUPPORTED。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 5,
+        "code": "class SemanticMatchExpr final : public Expression\n{\npublic:\n  SemanticMatchExpr(unique_ptr<Expression> column, string rule)\n      : column(std::move(column)), rule(std::move(rule)) {}\n  unique_ptr<Expression> copy() const override { return make_unique<SemanticMatchExpr>(column->copy(), rule); }\n  ExprType type() const override { return ExprType::SEMANTIC_MATCH; }\n  AttrType value_type() const override { return AttrType::BOOLEANS; }\n  RC get_value(const Tuple &, Value &) const override { return RC::UNSUPPORTED; }\n\n  unique_ptr<Expression> column;\n  string rule;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/expr/semantic_match_expr.h#L5"
+    },
+    {
+      "id": "resolve-stage",
+      "path": "miniob/src/observer/sql/parser/resolve_stage.cpp",
+      "title": "语义分析入口",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "确认数据库后调用Stmt::create_stmt。",
+      "whyChanged": "列绑定与目录检查属于内核语义分析。",
+      "input": "ParsedSqlNode及Db。",
+      "output": "已绑定Stmt或RC错误。",
+      "functions": [
+        {
+          "name": "handle_request",
+          "line": 30,
+          "description": "派发AST。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 48,
+        "code": "  rc = Stmt::create_stmt(db, *sql_node, stmt);\n  if (rc != RC::SUCCESS && rc != RC::UNIMPLEMENTED) {\n    LOG_WARN(\"failed to create stmt. rc=%d:%s\", rc, strrc(rc));\n    sql_result->set_return_code(rc);\n    return rc;\n  }\n\n  sql_event->set_stmt(stmt);\n"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/parser/resolve_stage.cpp#L48"
+    },
+    {
+      "id": "statement-dispatch",
+      "path": "miniob/src/observer/sql/stmt/stmt.cpp",
+      "title": "AST到语句对象",
+      "changeKind": "改造",
+      "tier": "support",
+      "role": "SELECT交给SelectStmt；目录命令转SemanticDefinitionStmt。",
+      "whyChanged": "查询与目录更新必须进入正确执行路径。",
+      "input": "SCF标志及AST。",
+      "output": "SelectStmt/SemanticDefinitionStmt/DatabaseStmt。",
+      "functions": [
+        {
+          "name": "create_stmt",
+          "line": 55,
+          "description": "统一派发。"
+        },
+        {
+          "name": "semantic dispatch",
+          "line": 122,
+          "description": "校验定义并创建命令对象。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 122,
+        "code": "    case SCF_CREATE_SEMANTIC:\n    case SCF_PUBLISH_SEMANTIC: {\n      const auto &node = sql_node.semantic_definition;\n      SemanticDefinition definition{node.name, node.version, node.rule, node.positive_example,\n          node.negative_example, node.published};\n      if (sql_node.flag == SCF_CREATE_SEMANTIC) {\n        RC rc = SemanticCatalog::validate(definition);\n        if (rc != RC::SUCCESS) return rc;\n      }\n      stmt = new SemanticDefinitionStmt(sql_node.flag == SCF_CREATE_SEMANTIC ?\n          StmtType::CREATE_SEMANTIC : StmtType::PUBLISH_SEMANTIC, definition);\n      return RC::SUCCESS;\n    }\n    case SCF_SHOW_SEMANTIC_DEFINITIONS: {\n      stmt = new DatabaseStmt(StmtType::SHOW_SEMANTIC_DEFINITIONS);"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/stmt/stmt.cpp#L122"
+    },
+    {
+      "id": "select-binding",
+      "path": "miniob/src/observer/sql/stmt/select_stmt.cpp",
+      "title": "提取谓词、绑定列、解析版本",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "从正向AND取出一个语义标记，限制单基表，解析版本并绑定文本列。",
+      "whyChanged": "在模型请求之前拒绝歧义和不支持结构。",
+      "input": "condition/relations和Db。",
+      "output": "semantic_column_/semantic_rule_/semantic_definition_；普通条件留给FilterStmt。",
+      "functions": [
+        {
+          "name": "extract_semantic",
+          "line": 35,
+          "description": "只穿过AND，不把OR当成可拆选择。"
+        },
+        {
+          "name": "semantic binding",
+          "line": 238,
+          "description": "规则长度、基表、目录状态、CHARS值类型检查。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 252,
+        "code": "    if (semantic->rule[0] == '@') {\n      SemanticDefinition definition;\n      rc = SemanticCatalog::resolve(db->path(), semantic->rule, definition);\n      if (rc != RC::SUCCESS) return rc;\n      semantic_definition = definition.reference();\n      semantic->rule = definition.expanded_rule();\n    }\n    vector<unique_ptr<Expression>> column;\n    rc = expression_binder.bind_expression(semantic->column, column);\n    if (OB_FAIL(rc)) {\n      return rc;\n    }\n    if (column.size() != 1 || column.front()->type() != ExprType::FIELD ||\n        column.front()->value_type() != AttrType::CHARS) {\n      return RC::SCHEMA_FIELD_TYPE_MISMATCH;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/stmt/select_stmt.cpp#L252"
+    },
+    {
+      "id": "expression-binder",
+      "path": "miniob/src/observer/sql/parser/expression_binder.cpp",
+      "title": "普通绑定器的防线",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "绑定FieldExpr；残留在普通树中的SEMANTIC_MATCH返回UNSUPPORTED。",
+      "whyChanged": "OR/投影等未实现位置不能悄悄接受语义调用。",
+      "input": "未绑定Expression。",
+      "output": "绑定表达式或错误。",
+      "functions": [
+        {
+          "name": "bind_expression",
+          "line": 52,
+          "description": "按ExprType处理。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 59,
+        "code": "    case ExprType::SEMANTIC_MATCH:\n      return RC::UNSUPPORTED;\n\n    case ExprType::STAR: {\n      return bind_star_expression(expr, bound_expressions);\n    } break;\n\n    case ExprType::UNBOUND_FIELD: {"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/parser/expression_binder.cpp#L59"
+    },
+    {
+      "id": "semantic-catalog",
+      "path": "miniob/src/observer/catalog/semantic_catalog.cpp",
+      "title": "持久化版本目录",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "按库读写JSON；禁止覆盖版本，要求发布和显式引用，规则嵌入版本身份。",
+      "whyChanged": "业务口径应可追溯，不能自动选最新版。",
+      "input": "Db.path、SemanticDefinition或@name:version。",
+      "output": "已发布定义和expanded_rule，或五种目录错误。",
+      "functions": [
+        {
+          "name": "expanded_rule",
+          "line": 106,
+          "description": "拼出版本、规则、正反例。"
+        },
+        {
+          "name": "create",
+          "line": 123,
+          "description": "加锁读取、查重与写入。"
+        },
+        {
+          "name": "publish",
+          "line": 140,
+          "description": "发布指定版本。"
+        },
+        {
+          "name": "resolve",
+          "line": 163,
+          "description": "强制正整数版本且已发布。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 163,
+        "code": "RC SemanticCatalog::resolve(const string &path, const string &reference, SemanticDefinition &definition)\n{\n  const size_t colon = reference.find(':');\n  if (reference.empty() || reference[0] != '@' || colon == string::npos || colon + 1 == reference.size()) {\n    return RC::SEMANTIC_VERSION_REQUIRED;\n  }\n  const string name = canonical_name(reference.substr(1, colon - 1));\n  if (!valid_name(name)) return RC::INVALID_ARGUMENT;\n  int version = 0;\n  for (size_t i = colon + 1; i < reference.size(); ++i) {\n    char c = reference[i];\n    if (c < '0' || c > '9' || version > (INT_MAX - (c - '0')) / 10) return RC::SEMANTIC_VERSION_REQUIRED;\n    version = version * 10 + c - '0';\n  }"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/catalog/semantic_catalog.cpp#L163"
+    },
+    {
+      "id": "definition-statement",
+      "path": "miniob/src/observer/sql/stmt/semantic_definition_stmt.h",
+      "title": "目录命令对象",
+      "changeKind": "新增",
+      "tier": "support",
+      "role": "携带创建/发布类型及定义。",
+      "whyChanged": "目录更新由内核执行，不由页面直接写文件。",
+      "input": "StmtType和SemanticDefinition。",
+      "output": "definition()供CommandExecutor使用。",
+      "functions": [
+        {
+          "name": "SemanticDefinitionStmt",
+          "line": 5,
+          "description": "轻量命令载体。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 5,
+        "code": "class SemanticDefinitionStmt final : public Stmt\n{\npublic:\n  SemanticDefinitionStmt(StmtType type, const SemanticDefinition &definition)\n      : type_(type), definition_(definition) {}\n  StmtType type() const override { return type_; }\n  const SemanticDefinition &definition() const { return definition_; }\nprivate:\n  StmtType type_;\n  SemanticDefinition definition_;\n};"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/stmt/semantic_definition_stmt.h#L5"
+    },
+    {
+      "id": "logical-plan",
+      "path": "miniob/src/observer/sql/optimizer/logical_plan_generator.cpp",
+      "title": "语义筛选逻辑节点的位置",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "在普通扫描/过滤之后、聚合之前放入SemanticFilter；计算LIMIT demand。",
+      "whyChanged": "避免先聚合或提前截断改变答案。",
+      "input": "绑定后的SelectStmt。",
+      "output": "含SemanticFilter的逻辑树。",
+      "functions": [
+        {
+          "name": "semantic logical node",
+          "line": 225,
+          "description": "传入Field/rule/prefiltered/demand。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 225,
+        "code": "  if (!select_stmt->semantic_rule().empty()) {\n    // LIMIT 0 needs no classification, including below blocking aggregation or sorting.\n    const bool bounded_input = select_stmt->limit() == 0 || (!group_by_oper && select_stmt->order().empty());\n    const int demand = bounded_input ? select_stmt->limit() : -1;\n    semantic_oper = make_unique<SemanticFilterLogicalOperator>(select_stmt->semantic_column(),\n        select_stmt->semantic_rule(), filter != nullptr, demand);\n    semantic_oper->add_child(std::move(*last_oper));\n    last_oper = &semantic_oper;\n  }\n\n  if (group_by_oper) {\n    if (*last_oper) {\n      group_by_oper->add_child(std::move(*last_oper));\n    }\n"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/logical_plan_generator.cpp#L225"
+    },
+    {
+      "id": "logical-node",
+      "path": "miniob/src/observer/sql/operator/semantic_filter_logical_operator.h",
+      "title": "语义逻辑节点合同",
+      "changeKind": "新增",
+      "tier": "support",
+      "role": "存Field、rule、prefiltered与demand。",
+      "whyChanged": "规划器需要明确语义与读取需求。",
+      "input": "绑定列、规则、普通过滤标志、demand。",
+      "output": "LogicalOperatorType::SEMANTIC_FILTER。",
+      "functions": [
+        {
+          "name": "SemanticFilterLogicalOperator",
+          "line": 4,
+          "description": "0跳过输入，正数用于允许的LIMIT。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 4,
+        "code": "class SemanticFilterLogicalOperator final : public LogicalOperator\n{\npublic:\n  SemanticFilterLogicalOperator(const Field &column, const string &rule, bool prefiltered, int demand)\n      : column(column), rule(rule), prefiltered(prefiltered), demand(demand) {}\n  LogicalOperatorType type() const override { return LogicalOperatorType::SEMANTIC_FILTER; }\n\n  Field column;\n  string rule;\n  bool prefiltered;\n  int demand;  // Zero skips input; a positive bound requires an unordered, ungrouped LIMIT.\n};"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/operator/semantic_filter_logical_operator.h#L4"
+    },
+    {
+      "id": "rewrite-engine",
+      "path": "miniob/src/observer/sql/optimizer/rewriter.cpp",
+      "title": "普通重写框架",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "注册表达式/空谓词/下推规则并递归子树。",
+      "whyChanged": "语义扩展继续使用结构化条件优化。",
+      "input": "逻辑树。",
+      "output": "等价重写树与change_made。",
+      "functions": [
+        {
+          "name": "Rewriter",
+          "line": 22,
+          "description": "注册规则。"
+        },
+        {
+          "name": "rewrite",
+          "line": 29,
+          "description": "递归应用。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 22,
+        "code": "Rewriter::Rewriter()\n{\n  rewrite_rules_.emplace_back(new ExpressionRewriter);\n  rewrite_rules_.emplace_back(new PredicateRewriteRule);\n  rewrite_rules_.emplace_back(new PredicatePushdownRewriter);\n}\n\nRC Rewriter::rewrite(unique_ptr<LogicalOperator> &oper, bool &change_made)"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/rewriter.cpp#L22"
+    },
+    {
+      "id": "predicate-pushdown",
+      "path": "miniob/src/observer/sql/optimizer/predicate_pushdown_rewriter.cpp",
+      "title": "普通比较下推",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "从AND中拆普通比较进入TableGet.predicates，不下推OR。",
+      "whyChanged": "金额条件才有机会先过滤并使用索引。",
+      "input": "Predicate→TableGet片段。",
+      "output": "扫描谓词及剩余条件。",
+      "functions": [
+        {
+          "name": "rewrite",
+          "line": 21,
+          "description": "匹配并移动条件。"
+        },
+        {
+          "name": "get_exprs_can_pushdown",
+          "line": 91,
+          "description": "递归AND/比较。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 118,
+        "code": "  } else if (expr->type() == ExprType::COMPARISON) {\n    // 如果是比较操作，并且比较的左边或右边是表某个列值，那么就下推下去\n\n    pushdown_exprs.emplace_back(std::move(expr));\n  }\n  return rc;\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/predicate_pushdown_rewriter.cpp#L118"
+    },
+    {
+      "id": "optimize-stage",
+      "path": "miniob/src/observer/sql/optimizer/optimize_stage.cpp",
+      "title": "优化入口与范围边界",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "先重写，语义区由物理生成器调自己的Cascades，外层排序聚合沿用。",
+      "whyChanged": "原全查询Cascades不覆盖全部外层算子，不能宣称全局搜索。",
+      "input": "逻辑树、Session。",
+      "output": "围绕语义winner组合的完整物理计划。",
+      "functions": [
+        {
+          "name": "handle_request",
+          "line": 43,
+          "description": "创建、重写和规划。"
+        },
+        {
+          "name": "generate_physical_plan",
+          "line": 156,
+          "description": "选择行/块执行。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 69,
+        "code": "  // Semantic selection regions are optimized in their own Cascades memo by\n  // PhysicalPlanGenerator. Outer ORDER/GROUP implementations are not yet in the\n  // legacy whole-query Cascades ruleset, so compose them around that winner.\n  if (sql_event->session_event()->session()->use_cascade() && logical_operator->type() != LogicalOperatorType::UPDATE &&\n      !contains_semantic(*logical_operator)) {\n    physical_operator = optimizer.optimize(logical_operator.get());\n    if (!physical_operator) {\n      rc = RC::INTERNAL;\n      LOG_WARN(\"failed to optimize logical plan. rc=%s\", strrc(rc));\n      return rc;\n    }\n    string phys_plan_str = OptimizerUtils::dump_physical_plan(physical_operator);\n\n    LOG_INFO(\"cascade physical plan:\\n%s\", phys_plan_str.c_str());"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/optimize_stage.cpp#L69"
+    },
+    {
+      "id": "physical-generator",
+      "path": "miniob/src/observer/sql/optimizer/physical_plan_generator.cpp",
+      "title": "语义区域入口与原扫描选择",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "SEMANTIC_FILTER转入optimize_semantic_pipeline；普通TableGet仍选索引/表扫。",
+      "whyChanged": "语义候选复用真实结构化扫描。",
+      "input": "语义节点或TableGet。",
+      "output": "winner子树或IndexScan/TableScan。",
+      "functions": [
+        {
+          "name": "SEMANTIC_FILTER",
+          "line": 106,
+          "description": "实际调用区域Cascades。"
+        },
+        {
+          "name": "TableGet create_plan",
+          "line": 198,
+          "description": "提取索引查找边界。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 106,
+        "code": "    case LogicalOperatorType::SEMANTIC_FILTER: {\n      auto &semantic = static_cast<SemanticFilterLogicalOperator &>(logical_operator);\n      return session ? optimize_semantic_pipeline(semantic, *session, oper) : RC::INTERNAL;\n    }\n    case LogicalOperatorType::PREDICATE: {\n      return create_plan(static_cast<PredicateLogicalOperator &>(logical_operator), oper, session);\n    } break;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/physical_plan_generator.cpp#L73"
+    },
+    {
+      "id": "cascades-registration",
+      "path": "miniob/src/observer/sql/optimizer/cascade/rules.cpp",
+      "title": "语义实现规则注册",
+      "changeKind": "改造",
+      "tier": "support",
+      "role": "把LogicalSemanticPipelineToPhysical加入原规则集。",
+      "whyChanged": "候选必须走真正的ApplyRule路径。",
+      "input": "RuleSet初始化。",
+      "output": "PHYSICAL_IMPLEMENTATION中的语义规则。",
+      "functions": [
+        {
+          "name": "RuleSet",
+          "line": 16,
+          "description": "保留旧规则并增加语义规则。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 16,
+        "code": "RuleSet::RuleSet()\n{\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalProjectionToProjection());\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalGetToPhysicalSeqScan());\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalInsertToInsert());\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalExplainToExplain());\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalCalcToCalc());\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalDeleteToDelete());\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalPredicateToPredicate());\n  add_rule(RuleSetName::PHYSICAL_IMPLEMENTATION, new LogicalSemanticPipelineToPhysical());\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/rules.cpp#L16"
+    },
+    {
+      "id": "semantic-rule",
+      "path": "miniob/src/observer/sql/optimizer/cascade/semantic_rule.cpp",
+      "title": "区域候选与真实物理树",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "收集扫描/条件，检查可交换性，将顺序、批宽、缓存变成完整候选树。",
+      "whyChanged": "补上真实决策层，不让执行方式固定或只在页面解释。",
+      "input": "Region、Session、TableGet、普通条件、成本画像。",
+      "output": "SemanticPipelinePhysical候选；身份含order/batch/cache。",
+      "functions": [
+        {
+          "name": "safe_comparison",
+          "line": 44,
+          "description": "仅同类型字段/常量简单比较可交换。"
+        },
+        {
+          "name": "transform",
+          "line": 202,
+          "description": "构造候选和可解释成本。"
+        },
+        {
+          "name": "calculate_cost",
+          "line": 151,
+          "description": "通过原Cascades接口返回区域总分。"
+        },
+        {
+          "name": "optimize_semantic_pipeline",
+          "line": 299,
+          "description": "创建区域并实际调用Optimizer。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 246,
+        "code": "    if (cost.semantic_first) {\n      child = make_unique<TableScanPhysicalOperator>(region.scan->table(), region.scan->read_write_mode(), region.scan->alias());\n      child = observe(session, true, std::move(child));\n    } else {\n      TableGetLogicalOperator scan(region.scan->table(), region.scan->read_write_mode(), region.scan->alias());\n      vector<unique_ptr<Expression>> copies;\n      for (auto *predicate : region.predicates) copies.push_back(predicate->copy());\n      scan.set_predicates(std::move(copies));\n      PhysicalPlanGenerator generator;\n      if (OB_FAIL(generator.create(scan, child, &session))) continue;\n      child = observe(session, true, std::move(child));\n      child = filter(region.residual, std::move(child));\n      child = observe(session, false, std::move(child));\n    }\n    std::ostringstream description;\n    description << std::fixed << std::setprecision(4)"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/semantic_rule.cpp#L246"
+    },
+    {
+      "id": "optimizer-context",
+      "path": "miniob/src/observer/sql/optimizer/cascade/optimizer_context.cpp",
+      "title": "候选进入Memo",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "递归登记节点、建立组表达式并管理候选所有权。",
+      "whyChanged": "语义候选复用原Memo体系。",
+      "input": "OperatorNode、target_group。",
+      "output": "GroupExpr与Memo记录。",
+      "functions": [
+        {
+          "name": "record_node_into_group",
+          "line": 53,
+          "description": "插入指定等价组。"
+        },
+        {
+          "name": "make_group_expression",
+          "line": 34,
+          "description": "组织子组。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 53,
+        "code": "  bool OptimizerContext::record_node_into_group(OperatorNode* node, GroupExpr **gexpr,\n                                    int target_group) {\n    auto new_gexpr = make_group_expression(node);\n    auto ptr = memo_->insert_expression(new_gexpr, target_group);\n    ASSERT(ptr, \"Root of expr should not fail insertion\");\n\n    (*gexpr) = ptr;\n    return (ptr == new_gexpr);\n  }\n"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/optimizer_context.cpp#L53"
+    },
+    {
+      "id": "memo",
+      "path": "miniob/src/observer/sql/optimizer/cascade/memo.cpp",
+      "title": "等价组与候选去重",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "按节点身份和子组去重，将替代方案放入同一组。",
+      "whyChanged": "不同order/batch/cache可在同一语义区域中竞争。",
+      "input": "GroupExpr和target_group。",
+      "output": "去重后的逻辑/物理组。",
+      "functions": [
+        {
+          "name": "insert_expression",
+          "line": 13,
+          "description": "查重并插入组。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 13,
+        "code": "GroupExpr *Memo::insert_expression(GroupExpr *gexpr, int target_group)\n{\n  gexpr->set_group_id(target_group);\n  auto it = group_expressions_.find(gexpr);\n  if (it != group_expressions_.end()) {\n    ASSERT(*gexpr == *(*it), \"GroupExpression should be equal\");\n    delete gexpr;\n    return *it;\n  }\n\n  group_expressions_.insert(gexpr);\n\n  // New expression, so try to insert into an existing group or"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/memo.cpp#L13"
+    },
+    {
+      "id": "apply-rule",
+      "path": "miniob/src/observer/sql/optimizer/cascade/tasks/apply_rule_task.cpp",
+      "title": "规则执行与计价任务",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "执行transform，把物理候选排入OptimizeInputs。",
+      "whyChanged": "真实任务栈驱动语义候选生成和评分。",
+      "input": "Rule与逻辑GroupExpr。",
+      "output": "待计价物理GroupExpr。",
+      "functions": [
+        {
+          "name": "perform",
+          "line": 18,
+          "description": "规则应用、Memo登记、排队。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 30,
+        "code": "  rule_->transform(before, &after, context_);\n  for (const auto &new_expr : after) {\n    GroupExpr *new_gexpr = nullptr;\n    auto g_id = group_expr_->get_group_id();\n    if (context_->record_node_into_group(new_expr.get(), &new_gexpr, g_id)) {\n      if (new_gexpr->get_op()->is_logical()) {\n        // further optimize new expr\n        push_task(new OptimizeExpression(new_gexpr, context_));\n      } else {\n        // calculate the cost of the new physical expr\n        push_task(new OptimizeInputs(new_gexpr, context_));\n      }\n    } else {\n      LOG_INFO(\"record_operator_node_into_group not insert new expr\");\n      new_gexpr->dump();"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/tasks/apply_rule_task.cpp#L30"
+    },
+    {
+      "id": "cost-task",
+      "path": "miniob/src/observer/sql/optimizer/cascade/tasks/o_input_task.cpp",
+      "title": "实际累计候选成本",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "调用CostModel并累加外部子组成本。",
+      "whyChanged": "完整语义区域候选没有外部子组，因此区域只计一次。",
+      "input": "待计价物理GroupExpr。",
+      "output": "local_cost并提交Group。",
+      "functions": [
+        {
+          "name": "perform",
+          "line": 18,
+          "description": "计算代价并更新组最优候选。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 26,
+        "code": "    cur_total_cost_ += context_->get_cost_model()->calculate_cost(\n          &context_->get_memo(), group_expr_);\n  }\n  for (; cur_child_idx_ < static_cast<int>(group_expr_->get_children_groups_size()); cur_child_idx_++) {"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/tasks/o_input_task.cpp#L26"
+    },
+    {
+      "id": "cost-model",
+      "path": "miniob/src/observer/sql/optimizer/cascade/cost_model.cpp",
+      "title": "成本接口分派",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "收集组属性，调用物理节点calculate_cost。",
+      "whyChanged": "把语义资源分真正交给Cascades。",
+      "input": "Memo和GroupExpr。",
+      "output": "double成本。",
+      "functions": [
+        {
+          "name": "calculate_cost",
+          "line": 16,
+          "description": "分派到op->calculate_cost。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 28,
+        "code": "  return op->calculate_cost(log_prop, child_log_props, this);\n\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/cost_model.cpp#L28"
+    },
+    {
+      "id": "winner-group",
+      "path": "miniob/src/observer/sql/optimizer/cascade/group.cpp",
+      "title": "最低分winner",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "更低分才替换winner。",
+      "whyChanged": "执行计划由候选成本选出。",
+      "input": "GroupExpr与cost。",
+      "output": "组winner指针。",
+      "functions": [
+        {
+          "name": "set_expr_cost",
+          "line": 51,
+          "description": "更新最低分。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 51,
+        "code": "bool Group::set_expr_cost(GroupExpr *expr, double cost) {\n  \n\n  if (std::get<0>(winner_) > cost) {\n    // this is lower cost\n    winner_ = std::make_tuple(cost, expr);\n    return true;\n  }\n  return false;\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/group.cpp#L51"
+    },
+    {
+      "id": "cascades-optimizer",
+      "path": "miniob/src/observer/sql/optimizer/cascade/optimizer.cpp",
+      "title": "运行任务栈并提取winner",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "登记区域，运行优化任务，取回被选物理对象所有权。",
+      "whyChanged": "winner必须成为实际执行子树。",
+      "input": "SemanticPipelineLogical。",
+      "output": "unique_ptr<PhysicalOperator>。",
+      "functions": [
+        {
+          "name": "optimize",
+          "line": 15,
+          "description": "登记和优化根组。"
+        },
+        {
+          "name": "choose_best_plan",
+          "line": 31,
+          "description": "释放Memo所有权并返回物理对象。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 38,
+        "code": "  auto winner = root_group->get_winner();\n  if (winner == nullptr) {\n    LOG_WARN(\"No winner found in group %d\", root_group_id);\n    return nullptr;\n  }\n  auto winner_contents = winner->get_op();\n  context_->get_memo().release_operator(winner_contents);\n  PhysicalOperator* winner_phys = dynamic_cast<PhysicalOperator*>(winner_contents);\n  LOG_TRACE(\"winner: %d\", winner_phys->type());\n  for (const auto& child : winner->get_child_group_ids()) {\n    winner_phys->add_child(choose_best_plan(child));\n  }"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/cascade/optimizer.cpp#L38"
+    },
+    {
+      "id": "decision-cost",
+      "path": "miniob/src/observer/sql/optimizer/semantic_decision.h",
+      "title": "候选属性、成本与风险",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "枚举合法顺序、1/4/16批宽、缓存；计算资源分E与λ风险罚分。",
+      "whyChanged": "让实际模型成本画像、缓存估计和不确定性影响选择。",
+      "input": "SemanticDecisionInput含基数/选择率/方差/共享画像/quota/强制开关。",
+      "output": "SemanticDecisionCost含rows/calls/input/output/expected/risk/total。",
+      "functions": [
+        {
+          "name": "semantic_decision_candidates",
+          "line": 41,
+          "description": "生成候选并计算E+R。"
+        },
+        {
+          "name": "semantic_shared_cost_profile",
+          "line": 95,
+          "description": "两顺序共享最新有供应商用量的画像。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 61,
+        "code": "        c.input_tokens = misses * in.input_tokens_per_row + c.calls * 32;\n        c.output_tokens = misses * in.output_tokens_per_row + c.calls * 8;\n        const double sql_work = semantic_first ? in.table_rows * in.selectivity : in.table_rows;\n        // A deterministic tie-break prefers reusable results when cost is equal.\n        c.expected = c.input_tokens + c.output_tokens + .05 * c.calls * in.latency_per_call_ms +\n            in.sql_cost_per_row * sql_work + .001 * batch + (reuse ? 0 : .0001) + (semantic_first ? .00001 : 0);\n        c.risk = in.risk_weight * (std::sqrt(std::max(0.0, misses * in.output_variance)) +\n            batch * std::sqrt(std::max(0.0, in.selectivity_variance)) * in.output_tokens_per_row);\n        c.total = c.expected + c.risk;\n        c.cold_budget_fit = misses <= in.quota.rows && c.calls <= in.quota.calls &&\n            c.output_tokens <= in.quota.output_tokens;\n        // Estimates never grant quota; dispatch enforces actual usage. Scalar\n        // remains a legal choice with budget 0 because every row may be cached."
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/semantic_decision.h#L61"
+    },
+    {
+      "id": "execution-feedback",
+      "path": "miniob/src/observer/sql/optimizer/semantic_feedback.cpp",
+      "title": "完整执行反馈",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "最多256个进程内上下文；只记录完整成功、未被受限LIMIT提前终止的执行。",
+      "whyChanged": "改进下一次估计，但不把缓存重放当独立标签。",
+      "input": "SemanticStats、key、full_scan、completed。",
+      "output": "最近总体的Beta平滑选择率；独立已知用量轮次的Welford输出方差和调用耗时。",
+      "functions": [
+        {
+          "name": "semantic_feedback_read",
+          "line": 13,
+          "description": "无观测返回先验。"
+        },
+        {
+          "name": "semantic_feedback_record",
+          "line": 20,
+          "description": "排除失败，重复总体覆盖而非累加。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 31,
+        "code": "  const auto judged = s.candidates - s.null_rows;\n  // Replaying the same cached rows must not manufacture independent samples.\n  // Use the most recent complete population with Beta(1,1) smoothing.\n  f.observations = judged;\n  const double positive = 1 + s.semantic_matches, negative = 1 + judged - s.semantic_matches;\n  const auto n = positive + negative;\n  f.selectivity = positive / n;\n  f.selectivity_variance = positive * negative / (n * n * (n + 1));\n  if (s.plan_order == \"sql_first\") f.sql_rows = s.candidates;\n  if (full_scan) f.table_rows = s.sql_input_rows;\n  if (s.cache_policy == \"reuse\" && judged) f.cache_hit_rate = double(s.cache_hits) / judged;\n  if (s.provider_rows && s.usage_known) {\n    f.input_per_row = double(s.input_tokens) / s.provider_rows;\n    f.output_per_row = double(s.output_tokens) / s.provider_rows;\n    ++entry.provider_samples;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/semantic_feedback.cpp#L31"
+    },
+    {
+      "id": "quota-plan",
+      "path": "miniob/src/observer/sql/optimizer/semantic_filter_plan.cpp",
+      "title": "配额继承及保留的早期规划",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "环境管理上限和会话值取较小者；仍保留早期局部批宽估算。",
+      "whyChanged": "为实际dispatch统一硬额度。新semantic_rule仅取该函数的quota，旧chosen不是最终winner。",
+      "input": "Session及MINI_OB_SEMANTIC_ROW/CALL_BUDGET。",
+      "output": "SemanticQuota；实际候选由semantic_decision和Memo选择。",
+      "functions": [
+        {
+          "name": "plan_semantic_filter",
+          "line": 29,
+          "description": "会话只能收紧环境上限，default继承。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 31,
+        "code": "  // A statement may tighten but never enlarge the administrative environment\n  // quota. Negative session values mean inherit; dispatch remains authoritative.\n  const auto rows = env_limit(\"MINI_OB_SEMANTIC_ROW_BUDGET\", 1024);\n  const auto calls = env_limit(\"MINI_OB_SEMANTIC_CALL_BUDGET\", 128);\n  const SemanticQuota quota{\n      session.semantic_budget_rows() < 0 ? rows : std::min(rows, static_cast<uint64_t>(session.semantic_budget_rows())),\n      session.semantic_budget_calls() < 0 ? calls : std::min(calls, static_cast<uint64_t>(session.semantic_budget_calls())),\n      static_cast<uint64_t>(session.semantic_budget_tokens())};\n  const Table *table = logical.column.table();\n  const auto analyzed = table->db()->catalog().get_table_stats(table->table_id()).row_nums;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/optimizer/semantic_filter_plan.cpp#L31"
+    },
+    {
+      "id": "semantic-physical",
+      "path": "miniob/src/observer/sql/operator/semantic_filter_physical_operator.cpp",
+      "title": "真正的批量语义执行器",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "读取tuple、跳过NULL、查缓存、批内去重、硬额度预留、发送批次、保留匹配tuple。",
+      "whyChanged": "接入带成本与失败风险的远程判断，同时保留真实订单字段。",
+      "input": "子tuple、绑定Field、rule、batch/quota/cache策略。",
+      "output": "通过的ValueListTuple和实际计量；模型仅收到临时批内id+text，真实order_id保留在tuple中。",
+      "functions": [
+        {
+          "name": "open",
+          "line": 69,
+          "description": "清零本语句统计。"
+        },
+        {
+          "name": "fill_batch",
+          "line": 91,
+          "description": "批读、缓存、预留和判定。"
+        },
+        {
+          "name": "next",
+          "line": 209,
+          "description": "逐条输出已接受tuple。"
+        },
+        {
+          "name": "VerdictCache",
+          "line": 21,
+          "description": "512项内容LRU，只存真假判定。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 164,
+        "code": "  if (!misses.empty()) {\n    if (s.provider_calls >= s.call_budget || misses.size() > s.row_budget - s.provider_rows ||\n        s.charged_output_tokens >= s.token_budget) {\n      return fail(RC::SEMANTIC_BUDGET_EXCEEDED, \"budget_exceeded\");\n    }\n    const uint64_t cap = std::min(SEMANTIC_MAX_BATCH_OUTPUT_TOKENS, s.token_budget - s.charged_output_tokens);\n    ++s.provider_calls;\n    s.provider_rows += misses.size();\n    // Reserve before sending. A timeout or malformed reply may still have incurred the full charge.\n    s.charged_output_tokens += cap;\n    const auto started = std::chrono::steady_clock::now();\n    RC rc = semantic_classify_batch(s.model, rule_, misses, cap, result);\n    s.provider_elapsed_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();\n    if (rc == RC::SEMANTIC_BUDGET_EXCEEDED) {\n      s.usage_known = false;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/operator/semantic_filter_physical_operator.cpp#L164"
+    },
+    {
+      "id": "table-scan",
+      "path": "miniob/src/observer/sql/operator/table_scan_physical_operator.cpp",
+      "title": "表扫描执行器",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "顺序读取记录并应用扫描内普通谓词。",
+      "whyChanged": "SQL先复用普通过滤；语义先构造不带普通谓词的裸扫描。",
+      "input": "Table、读取模式、predicates。",
+      "output": "RowTuple。",
+      "functions": [
+        {
+          "name": "next_filtered",
+          "line": 57,
+          "description": "读记录并过滤。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 57,
+        "code": "RC TableScanPhysicalOperator::next_filtered(bool current_page_only)\n{\n  RC rc = RC::SUCCESS;\n  auto *page = current_page_only ? dynamic_cast<HeapRecordScanner *>(record_scanner_) : nullptr;\n  if (current_page_only && page == nullptr) {\n    return RC::UNSUPPORTED;\n  }\n  Session *session = Session::current_session();\n  bool filter_result = false;\n  while (OB_SUCC(rc = page ? page->next_in_page(current_record_) : record_scanner_->next(current_record_))) {\n    LOG_TRACE(\"got a record. rid=%s\", current_record_.rid().to_string().c_str());\n    "
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/operator/table_scan_physical_operator.cpp#L31"
+    },
+    {
+      "id": "index-scan",
+      "path": "miniob/src/observer/sql/operator/index_scan_physical_operator.cpp",
+      "title": "索引扫描执行器",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "用范围/等值键查RID，再取记录并过滤剩余条件。",
+      "whyChanged": "金额条件可以先缩小输入。",
+      "input": "Index、上下界、predicates。",
+      "output": "通过索引和普通条件的RowTuple。",
+      "functions": [
+        {
+          "name": "open",
+          "line": 36,
+          "description": "建立范围或等值扫描。"
+        },
+        {
+          "name": "next",
+          "line": 61,
+          "description": "RID定位记录。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 42,
+        "code": "  IndexScanner *index_scanner = equal_binary_key_.empty()\n      ? index_->create_scanner(left_value_.attr_type() == AttrType::UNDEFINED ? nullptr : left_value_.data(),\n            left_value_.length(), left_inclusive_,\n            right_value_.attr_type() == AttrType::UNDEFINED ? nullptr : right_value_.data(),\n            right_value_.length(), right_inclusive_)\n      : index_->create_scanner(equal_binary_key_.data(), equal_binary_key_.size(), true,\n            equal_binary_key_.data(), equal_binary_key_.size(), true);\n  if (nullptr == index_scanner) {\n    LOG_WARN(\"failed to create index scanner\");"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/operator/index_scan_physical_operator.cpp#L42"
+    },
+    {
+      "id": "ordinary-filter",
+      "path": "miniob/src/observer/sql/operator/predicate_physical_operator.cpp",
+      "title": "普通条件迭代器",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "计算传统布尔Expression，仅输出通过行。",
+      "whyChanged": "语义先之后仍须真实执行原SQL条件。",
+      "input": "tuple与普通Expression。",
+      "output": "通过普通条件的同一tuple。",
+      "functions": [
+        {
+          "name": "next",
+          "line": 36,
+          "description": "get_value并读取布尔。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 50,
+        "code": "    rc = expression_->get_value(*tuple, value);\n    if (rc != RC::SUCCESS) {\n      return rc;\n    }\n\n    if (value.get_boolean()) {\n      return rc;\n    }\n  }\n  return rc;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/operator/predicate_physical_operator.cpp#L50"
+    },
+    {
+      "id": "bridge-contract",
+      "path": "miniob/src/observer/sql/semantic/semantic_client.h",
+      "title": "内核与模型桥的数据合同",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "定义临时id/text、布尔、usage及长度上限。",
+      "whyChanged": "响应必须逐条可对齐，模型不能生成任意SQL或订单。",
+      "input": "SemanticInput数组、rule、identity、output cap。",
+      "output": "SemanticBatchResult：verdicts、usage、charged_output_tokens。",
+      "functions": [
+        {
+          "name": "limits",
+          "line": 10,
+          "description": "规则1024字节、文本4096、批16、单批输出512。"
+        },
+        {
+          "name": "SemanticInput",
+          "line": 15,
+          "description": "仅临时id和文本。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 10,
+        "code": "constexpr std::size_t SEMANTIC_MAX_RULE_BYTES = 1024;\nconstexpr std::size_t SEMANTIC_MAX_TEXT_BYTES = 4096;\nconstexpr std::size_t SEMANTIC_MAX_BATCH_ROWS = 16;\nconstexpr uint64_t SEMANTIC_MAX_BATCH_OUTPUT_TOKENS = 512;\n\nstruct SemanticInput\n{\n  uint32_t    id;\n  std::string text;\n};\n\nstruct SemanticVerdict\n{\n  uint32_t id;"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/semantic/semantic_client.h#L10"
+    },
+    {
+      "id": "cpp-http-client",
+      "path": "miniob/src/observer/sql/semantic/semantic_client.cpp",
+      "title": "严格本机HTTP客户端",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "GET模型身份、POST批次，校验HTTP/JSON/身份/id/布尔/用量。",
+      "whyChanged": "错位或失败不能当false，更不能交付成功半截数据。",
+      "input": "identity/rule/rows/max_output_tokens。",
+      "output": "按输入顺序整理的结果，或明确provider/budget错误。",
+      "functions": [
+        {
+          "name": "semantic_model_namespace",
+          "line": 291,
+          "description": "请求本机部署身份。"
+        },
+        {
+          "name": "semantic_classify_batch",
+          "line": 306,
+          "description": "构造批次并核对返回集合。"
+        },
+        {
+          "name": "exchange",
+          "line": 219,
+          "description": "有界超时loopback HTTP交换。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 332,
+        "code": "  request[\"identity\"]          = identity;\n  request[\"rule\"]              = rule;\n  request[\"rows\"]              = std::move(inputs);\n  request[\"max_output_tokens\"] = Json::UInt64(max_output_tokens);\n\n  Json::Value response;\n  const RC rc = exchange(\"/semantic/v1/classify\", &request, response);\n  if (rc != RC::SUCCESS) {\n    return rc;\n  }\n  SemanticBatchResult parsed;\n  const Json::Value &verdicts = response[\"verdicts\"];\n  if (response.size() != 4 || !is_string(response[\"identity\"], identity) || !verdicts.isArray() ||\n      verdicts.size() != rows.size() || !response.isMember(\"usage\") ||\n      !unsigned_integer(response[\"charged_output_tokens\"], max_output_tokens, parsed.charged_output_tokens) ||"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/semantic/semantic_client.cpp#L332"
+    },
+    {
+      "id": "node-provider",
+      "path": "miniob-studio/server/semantic-provider.js",
+      "title": "Node模型桥与DeepSeek判断",
+      "changeKind": "新增",
+      "tier": "core",
+      "role": "规则和文本作为数据，要求严格JSON标签；部署身份隔离模型/提示词/实例变化。",
+      "whyChanged": "密钥留在服务端，内核只依赖可验证的批处理协议。",
+      "input": "/semantic/v1/model与/classify请求。",
+      "output": "identity/verdicts/usage/charged_output_tokens或结构化HTTP错误。",
+      "functions": [
+        {
+          "name": "createSemanticProvider",
+          "line": 148,
+          "description": "本地服务及部署身份。"
+        },
+        {
+          "name": "classify",
+          "line": 179,
+          "description": "调用供应商并核对响应。"
+        },
+        {
+          "name": "parseCompletion",
+          "line": 114,
+          "description": "检查模型JSON与usage。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 185,
+        "code": "      const data = await request(config, {\n        messages: [\n          { role: 'system', content: systemPrompt },\n          { role: 'user', content: JSON.stringify({ rule: batch.rule, rows: batch.rows }) },\n        ],\n        response_format: { type: 'json_object' },\n        thinking: { type: 'disabled' },\n        temperature,\n        max_tokens: batch.max_output_tokens,\n      }, controller.signal)\n      if (!data.ok) {\n        await data.body?.cancel()"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/server/semantic-provider.js#L185"
+    },
+    {
+      "id": "provider-config",
+      "path": "miniob-studio/server/deepseek.js",
+      "title": "服务端模型配置",
+      "changeKind": "改造",
+      "tier": "support",
+      "role": "读环境或本地未提交配置，语义模型可单独指定。",
+      "whyChanged": "避免密钥出现在SQL、网页、报告或仓库。",
+      "input": "DEEPSEEK_API_KEY/SEMANTIC_MODEL/REVISION。",
+      "output": "{key,model,revision}；语义默认deepseek-flash。",
+      "functions": [
+        {
+          "name": "deepseekConfig",
+          "line": 6,
+          "description": "semantic=true读取语义配置。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 27,
+        "code": "  if (semantic) {\n    const model = setting('DEEPSEEK_SEMANTIC_MODEL') || 'deepseek-flash'\n    return { key, model, revision: setting('DEEPSEEK_SEMANTIC_MODEL_REVISION') }\n  }\n  const model = setting('DEEPSEEK_MODEL') || 'deepseek-flash'\n  return { key, model }\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob-studio/server/deepseek.js#L27"
+    },
+    {
+      "id": "session-settings",
+      "path": "miniob/src/observer/session/session.h",
+      "title": "会话设置与最近统计",
+      "changeKind": "改造",
+      "tier": "support",
+      "role": "存预算、顺序、批宽、缓存、risk及SemanticStats。",
+      "whyChanged": "SET和SHOW都属于连接，不能跨连接拼接。",
+      "input": "SET更新与执行计量。",
+      "output": "Session访问器；默认tokens4096/batch0/auto/risk1。",
+      "functions": [
+        {
+          "name": "semantic_stats",
+          "line": 103,
+          "description": "当前连接计量。"
+        },
+        {
+          "name": "semantic_budget_rows",
+          "line": 106,
+          "description": "内部-1继承环境上限。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 103,
+        "code": "  SemanticStats &semantic_stats() { return semantic_stats_; }\n  int semantic_budget_tokens() const { return semantic_budget_tokens_; }\n  void set_semantic_budget_tokens(int n) { semantic_budget_tokens_ = n; }\n  int semantic_budget_rows() const { return semantic_budget_rows_; }\n  void set_semantic_budget_rows(int n) { semantic_budget_rows_ = n; }\n  int semantic_budget_calls() const { return semantic_budget_calls_; }\n  void set_semantic_budget_calls(int n) { semantic_budget_calls_ = n; }\n  const string &semantic_plan_order() const { return semantic_plan_order_; }\n  void set_semantic_plan_order(string value) { semantic_plan_order_ = std::move(value); }\n  const string &semantic_cache() const { return semantic_cache_; }\n  void set_semantic_cache(string value) { semantic_cache_ = std::move(value); }\n  int semantic_batch_size() const { return semantic_batch_size_; }\n  void set_semantic_batch_size(int value) { semantic_batch_size_ = value; }\n  int semantic_risk_weight() const { return semantic_risk_weight_; }\n  void set_semantic_risk_weight(int value) { semantic_risk_weight_ = value; }\n\n  void set_sql_debug(bool sql_debug) { sql_debug_ = sql_debug; }\n  bool sql_debug_on() const { return sql_debug_; }"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/session/session.h#L86"
+    },
+    {
+      "id": "set-options",
+      "path": "miniob/src/observer/sql/executor/set_variable_executor.cpp",
+      "title": "策略与预算的严格校验",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "仅接受有限枚举和整数范围，default恢复继承。",
+      "whyChanged": "无约束字符串不能改变执行契约。",
+      "input": "SetVariableStmt.var_name/var_value。",
+      "output": "校验后的Session字段或VARIABLE_NOT_VALID。",
+      "functions": [
+        {
+          "name": "execute",
+          "line": 13,
+          "description": "tokens/rows/calls/order/batch/cache/risk分支。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 28,
+        "code": "    } else if (strcasecmp(var_name, \"semantic_budget_rows\") == 0 || strcasecmp(var_name, \"semantic_budget_calls\") == 0) {\n      const bool inherit = var_value.attr_type() == AttrType::CHARS &&\n          strcasecmp(var_value.get_string().c_str(), \"default\") == 0;\n      if (!inherit && (var_value.attr_type() != AttrType::INTS || var_value.get_int() < 0 || var_value.get_int() > 1000000)) {\n        return RC::VARIABLE_NOT_VALID;\n      }\n      const int limit = inherit ? -1 : var_value.get_int();\n      if (strcasecmp(var_name, \"semantic_budget_rows\") == 0) session->set_semantic_budget_rows(limit);\n      else session->set_semantic_budget_calls(limit);\n    } else if (strcasecmp(var_name, \"semantic_plan_order\") == 0 || strcasecmp(var_name, \"semantic_cache\") == 0) {\n      if (var_value.attr_type() != AttrType::CHARS) return RC::VARIABLE_NOT_VALID;\n      string value = var_value.get_string();"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/executor/set_variable_executor.cpp#L28"
+    },
+    {
+      "id": "semantic-stats",
+      "path": "miniob/src/observer/sql/semantic/semantic_stats.h",
+      "title": "估计与实测分开记录",
+      "changeKind": "新增",
+      "tier": "support",
+      "role": "存实际candidates/matched/emitted/provider/tokens/identity/status及计划估计。",
+      "whyChanged": "不能将EXPLAIN估计当成真实节省。",
+      "input": "迭代器计数与winner估计。",
+      "output": "供SHOW转换的SemanticStats。",
+      "functions": [
+        {
+          "name": "SemanticStats",
+          "line": 6,
+          "description": "每条语义算子open时清零，绑定前失败不经过它。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 6,
+        "code": "struct SemanticStats\n{\n  uint64_t candidates = 0, matched = 0, cache_hits = 0, dedup_hits = 0, null_rows = 0;\n  uint64_t provider_rows = 0, provider_calls = 0, batch_size = 0;\n  uint64_t row_budget = 0, call_budget = 0, token_budget = 0;\n  uint64_t input_tokens = 0, output_tokens = 0, charged_output_tokens = 0;\n  bool usage_known = true;\n  std::string optimizer = \"cascades_semantic\", plan_order = \"sql_first\", cache_policy = \"reuse\", feedback_source = \"prior\";\n  uint64_t sql_input_rows = 0, sql_output_rows = 0, semantic_matches = 0, emitted_rows = 0;\n  uint64_t feedback_samples = 0, candidate_plans = 0;\n  double estimated_cost = 0, risk_penalty = 0, provider_elapsed_ms = 0;\n  std::string model;\n  std::string status = \"idle\";\n};"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/semantic/semantic_stats.h#L6"
+    },
+    {
+      "id": "command-executor",
+      "path": "miniob/src/observer/sql/executor/command_executor.cpp",
+      "title": "目录命令与SHOW统计",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "执行目录create/publish/list，并把当前Session统计转为单行表。",
+      "whyChanged": "目录和计量必须能直接通过SQL访问。",
+      "input": "SemanticDefinitionStmt或SHOW命令。",
+      "output": "更新目录、定义列表、统计列。",
+      "functions": [
+        {
+          "name": "semantic command",
+          "line": 106,
+          "description": "调用SemanticCatalog。"
+        },
+        {
+          "name": "show semantic stats",
+          "line": 137,
+          "description": "逐字段输出当前Session计量。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 137,
+        "code": "    case StmtType::SHOW_SEMANTIC_STATS: {\n      const auto &s = sql_event->session_event()->session()->semantic_stats();\n      TupleSchema schema;\n      vector<string> cells;\n      auto add = [&](const char *name, string value) {\n        schema.append_cell(name);\n        cells.push_back(std::move(value));\n      };\n      add(\"candidates\", std::to_string(s.candidates));\n      add(\"matched\", std::to_string(s.matched));\n      add(\"cache_hits\", std::to_string(s.cache_hits));\n      add(\"dedup_hits\", std::to_string(s.dedup_hits));\n      add(\"null_rows\", std::to_string(s.null_rows));\n      add(\"provider_rows\", std::to_string(s.provider_rows));\n      add(\"provider_calls\", std::to_string(s.provider_calls));\n      add(\"batch_size\", std::to_string(s.batch_size));"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/executor/command_executor.cpp#L134",
+      "sourceNote": "这里显示修订包内的代码与行号。GitHub 链接定位到原压缩包中相同的函数，便于对照。"
+    },
+    {
+      "id": "execute-stage",
+      "path": "miniob/src/observer/sql/executor/execute_stage.cpp",
+      "title": "将计划交给结果执行",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "查询计划移入SqlResult，命令交CommandExecutor。",
+      "whyChanged": "最终SQL结果由数据库执行，而非模型旁路生成。",
+      "input": "SQLStageEvent中的算子或Stmt。",
+      "output": "拥有物理算子的SqlResult。",
+      "functions": [
+        {
+          "name": "handle_request",
+          "line": 28,
+          "description": "区分查询与命令。"
+        },
+        {
+          "name": "handle_request_with_physical_operator",
+          "line": 50,
+          "description": "移动算子所有权。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 57,
+        "code": "  SqlResult *sql_result = sql_event->session_event()->sql_result();\n  sql_result->set_operator(std::move(physical_operator));\n  return rc;\n}"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/executor/execute_stage.cpp#L57"
+    },
+    {
+      "id": "sql-result",
+      "path": "miniob/src/observer/sql/executor/sql_result.cpp",
+      "title": "驱动open/next/close及事务收尾",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "递归识别语义算子，驱动物理迭代器并处理生命周期。",
+      "whyChanged": "协议需识别后续批次可能失败的语义查询，资源必须关闭。",
+      "input": "物理树。",
+      "output": "Tuple流、RC、结果状态。",
+      "functions": [
+        {
+          "name": "has_semantic_filter",
+          "line": 43,
+          "description": "递归检查。"
+        },
+        {
+          "name": "next_tuple",
+          "line": 85,
+          "description": "next后取current_tuple。"
+        },
+        {
+          "name": "close",
+          "line": 59,
+          "description": "关闭算子和处理事务。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 85,
+        "code": "RC SqlResult::next_tuple(Tuple *&tuple)\n{\n  RC rc = operator_->next();\n  if (rc != RC::SUCCESS) {\n    return rc;\n  }\n\n  tuple = operator_->current_tuple();\n  return rc;\n}\n"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/executor/sql_result.cpp#L85"
+    },
+    {
+      "id": "plain-result",
+      "path": "miniob/src/observer/net/plain_communicator.cpp",
+      "title": "plain完整成功或明确失败",
+      "changeKind": "改造",
+      "tier": "core",
+      "role": "先暂存语义结果，后续任一批失败就丢弃已暂存行。",
+      "whyChanged": "plain没有返回行后的错误包，不能给用户成功外观的半截答案。",
+      "input": "SqlResult行迭代与错误。",
+      "output": "完整成功结果或单个错误；同连接仍可SHOW。",
+      "functions": [
+        {
+          "name": "write_result",
+          "line": 174,
+          "description": "含语义算子时走暂存路径。"
+        },
+        {
+          "name": "write_semantic_result",
+          "line": 198,
+          "description": "成功才拷回连接。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 213,
+        "code": "  RC flush_rc = spool.close();\n  if (OB_SUCC(rc)) {\n    rc = result->return_code();\n  }\n  if (OB_SUCC(rc)) {\n    rc = flush_rc;\n  }\n  if (OB_FAIL(rc)) {\n    result->set_return_code(rc);\n    if (result->has_operator()) {\n      result->close();\n    }\n    result->set_state_string(\"Semantic query failed; see SHOW SEMANTIC STATS\");\n    return write_state(event, need_disconnect);\n  }\n  if (std::fseek(file.get(), 0, SEEK_SET) != 0) {\n    result->set_return_code(RC::IOERR_SEEK);"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/net/plain_communicator.cpp#L213"
+    },
+    {
+      "id": "explain-operator",
+      "path": "miniob/src/observer/sql/operator/explain_physical_operator.cpp",
+      "title": "EXPLAIN为何不会执行模型",
+      "changeKind": "沿用",
+      "tier": "support",
+      "role": "只dump子物理树，不调用子算子的open/next。",
+      "whyChanged": "预览和真实执行必须分开。",
+      "input": "已生成的子物理树。",
+      "output": "计划字符串。",
+      "functions": [
+        {
+          "name": "open",
+          "line": 21,
+          "description": "只清空自身字符串。"
+        },
+        {
+          "name": "generate_physical_plan",
+          "line": 30,
+          "description": "遍历计划而非执行。"
+        }
+      ],
+      "excerpt": {
+        "startLine": 21,
+        "code": "RC ExplainPhysicalOperator::open(Trx *)\n{\n  ASSERT(children_.size() == 1, \"explain must has 1 child\");\n  physical_plan_.clear();\n  return RC::SUCCESS;\n}\n\nRC ExplainPhysicalOperator::close() { return RC::SUCCESS; }\n\nvoid ExplainPhysicalOperator::generate_physical_plan()\n{\n  ASSERT(children_.size() == 1, \"explain must has 1 child\");\n  physical_plan_ = OptimizerUtils::dump_physical_plan(children_.front());\n}\n"
+      },
+      "sourceUrl": "https://github.com/ykkhh/database_work/blob/9f0c8b5a5395ced750891aab27d27a850316d7cc/miniob/src/observer/sql/operator/explain_physical_operator.cpp#L21"
+    }
+  ],
+  "flow": [
+    {
+      "id": "manual-entry",
+      "title": "1A 手写SQL入口",
+      "input": "编辑器中的SQL或选中片段",
+      "output": "POST /api/query的{sql,database}",
+      "explanation": "SqlEditor发run，App优先运行选区，否则运行全文；脚本拆分后同一连接顺序执行。无需专用语义按钮。",
+      "fileIds": [
+        "sql-editor",
+        "app-shell",
+        "sql-script"
+      ]
+    },
+    {
+      "id": "business",
+      "title": "1B 业务工作台入口",
+      "input": "金额阈值、评价字段、中文口径",
+      "output": "受约束的SELECT和SET",
+      "explanation": "这是另一入口：SemanticWorkbench经semantic-query生成SQL，再由fulfillment编排。与手写SQL在mysql2网关汇合。",
+      "fileIds": [
+        "workbench",
+        "query-builder",
+        "fulfillment-api"
+      ]
+    },
+    {
+      "id": "gateway",
+      "title": "2 同一连接提交到内核",
+      "input": "sql、database、运行模式",
+      "output": "COM_QUERY文本及顺序结果",
+      "explanation": "手写SQL经/api/query进入runStatements；业务工作台经fulfillment编排后也进入该网关。两种入口在此汇合，使用同一mysql2连接顺序提交；手写SQL不经过fulfillmentQuery。错误、截断和不完整结果不能包装为成功。",
+      "fileIds": [
+        "gateway",
+        "mysql-protocol"
+      ]
+    },
+    {
+      "id": "parse",
+      "title": "3 词法与语法建立结构",
+      "input": "SQL文本",
+      "output": "ParsedSqlNode与SemanticMatchExpr",
+      "explanation": "此时只建立语法树，尚不理解评价，也不调用模型。",
+      "fileIds": [
+        "session-pipeline",
+        "parse-stage",
+        "parse-entry",
+        "lexer",
+        "grammar",
+        "parse-definitions",
+        "semantic-expression"
+      ]
+    },
+    {
+      "id": "bind",
+      "title": "4 绑定文本列与显式版本",
+      "input": "AST、Db、@name:version",
+      "output": "绑定Field和完整规则",
+      "explanation": "只从正向AND提取一个语义谓词；列需文本值类型，目录引用需已发布显式版本。",
+      "fileIds": [
+        "resolve-stage",
+        "statement-dispatch",
+        "select-binding",
+        "expression-binder",
+        "semantic-catalog",
+        "definition-statement"
+      ]
+    },
+    {
+      "id": "logical",
+      "title": "5 形成逻辑筛选区域",
+      "input": "SelectStmt、普通条件、LIMIT需求",
+      "output": "扫描/普通过滤→语义→聚合/排序",
+      "explanation": "普通重写与下推照常生效；语义是独立算子而非普通逐行函数。",
+      "fileIds": [
+        "logical-plan",
+        "logical-node",
+        "rewrite-engine",
+        "predicate-pushdown"
+      ]
+    },
+    {
+      "id": "memo",
+      "title": "6 Cascades比较真实执行方式",
+      "input": "先验/实测基数、成本画像、配额、策略",
+      "output": "最低资源分的物理子树",
+      "explanation": "实现规则生成合法order/batch/cache候选；原Memo任务栈计算代价并取winner。范围仅单表语义选择区。",
+      "fileIds": [
+        "optimize-stage",
+        "physical-generator",
+        "cascades-registration",
+        "semantic-rule",
+        "optimizer-context",
+        "memo",
+        "apply-rule",
+        "cost-task",
+        "cost-model",
+        "winner-group",
+        "cascades-optimizer",
+        "decision-cost"
+      ]
+    },
+    {
+      "id": "execute",
+      "title": "7 读取真实订单、缓存与配额",
+      "input": "winner、扫描tuple、绑定Field",
+      "output": "待判断唯一文本及保留的原tuple",
+      "explanation": "NULL跳过，缓存按内容复用。模型批次只包含临时id+text；真实order_id保留在复制tuple中。LIMIT 0和预算拒绝可在此结束而不请求推理。",
+      "fileIds": [
+        "table-scan",
+        "index-scan",
+        "ordinary-filter",
+        "semantic-physical",
+        "quota-plan",
+        "bridge-contract"
+      ]
+    },
+    {
+      "id": "provider",
+      "title": "8 严格协议后调用模型",
+      "input": "identity、rule、rows、output cap",
+      "output": "对齐的matched布尔和usage",
+      "explanation": "C++连本机桥，Node持有密钥调用DeepSeek。身份、缺行、重复id、伪布尔或用量越界都应报错。",
+      "fileIds": [
+        "cpp-http-client",
+        "node-provider",
+        "provider-config"
+      ]
+    },
+    {
+      "id": "return",
+      "title": "9 数据库返回证据和本次计量",
+      "input": "真假标签、原tuple、剩余SQL算子",
+      "output": "订单/聚合结果与SHOW统计",
+      "explanation": "最终SQL结果由数据库组成。plain失败丢弃暂存行；MySQL错误不能作为成功结果。绑定前失败不一定重置上一条STATS。",
+      "fileIds": [
+        "execute-stage",
+        "sql-result",
+        "plain-result",
+        "mysql-protocol",
+        "semantic-stats",
+        "session-settings",
+        "set-options",
+        "command-executor"
+      ]
+    },
+    {
+      "id": "feedback",
+      "title": "10 完整执行校准下一次估计",
+      "input": "完整成功且未提前停止的统计",
+      "output": "有界进程内反馈",
+      "explanation": "缓存重放不伪增独立标签；选择率按顺序分开，模型成本画像共享。风险为代理，不是性能保证。",
+      "fileIds": [
+        "execution-feedback",
+        "decision-cost",
+        "semantic-rule"
+      ]
+    },
+    {
+      "id": "explain",
+      "title": "旁路：EXPLAIN只输出计划",
+      "input": "已经生成的winner物理树",
+      "output": "可读计划字符串",
+      "explanation": "这是只预览的支路：不打开子SemanticFilter、不读取评价、不请求模型；正常SELECT不经过此支路。",
+      "fileIds": [
+        "explain-operator",
+        "sql-result",
+        "mysql-protocol"
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "title": "支持的SQL位置",
+      "detail": "单基表SELECT中的一个正向SEMANTIC_MATCH，位于WHERE的AND分支；第一参数是列引用，第二参数是文字规则或@name:version字符串。可在筛选后组合聚合、HAVING、排序和LIMIT。OR中的语义谓词、JOIN/子查询语义谓词、写入/CTAS/视图场景拒绝。"
+    },
+    {
+      "title": "文本与协议长度",
+      "detail": "规则最多1024 UTF-8字节，目录展开规则也受限；文本最多4096字节；NULL跳过。单批最多16个唯一文本，输出预留最多512 token。SQL词法器没有通用字符串转义。"
+    },
+    {
+      "title": "实际发送范围",
+      "detail": "semantic_first可先读取整张来源表的评价，包括之后被金额条件排除的行；SQL-first只处理普通条件后的候选。发送的是规则与临时id+评价文本，模型不生成原订单号和金额。"
+    },
+    {
+      "title": "优化范围与代价",
+      "detail": "真实Cascades仅搜索单表语义选择区域；外层排序聚合沿用已有实现，未实现全局JOIN搜索或通用property_set.batch_size。E+风险是资源代理分数，不是货币、P95或全局最优证明。"
+    },
+    {
+      "title": "重排与结果等价",
+      "detail": "同类型字段/常量简单比较才考虑语义先，受限LIMIT不交换。成功且确定的判断下才能讨论结果等价；长文本、供应商错误和批次上下文可能改变错误时机或判定。"
+    },
+    {
+      "title": "额度单位",
+      "detail": "tokens限制每条语义语句输出，输入另记；rows/calls也每语句重置，显式值只能收紧环境上限。default恢复继承。未知用量保守保留预留额度，不伪造用量。"
+    },
+    {
+      "title": "缓存及反馈寿命",
+      "detail": "512项判定缓存和最多256上下文反馈都在进程内，重启不持久化。缓存键含部署身份、库表列、规则及文本。规划读取最近观测画像，不会调用模型确认最新身份，估计可能过时。"
+    },
+    {
+      "title": "反馈样本口径",
+      "detail": "反馈轮次不是独立标签数；选择率来自最近完整总体的Beta(1,1)平滑，缓存重放不使方差虚假收缩。输出用量方差用另行计数的已知供应商用量轮次更新，失败/截断/LIMIT提前结束不训练。"
+    },
+    {
+      "title": "目录边界",
+      "detail": "目录持久化规则和版本，不证明规则正确；没有角色审批、跨版本审计或通用CREATE METRIC聚合指标DSL。正常重启恢复已验证，不等于断电事务保证。"
+    },
+    {
+      "title": "事务与对照",
+      "detail": "默认vacuous事务不提供并发快照。网页四轮对照限静态小表，每轮核对源内容且硬限16行/16调用；不能宣传为完整快照隔离。"
+    },
+    {
+      "title": "统计与失败",
+      "detail": "SHOW读取当前连接最近语义算子计量；绑定/规划拒绝发生在open之前时，可能仍见idle或上一条统计。semantic_matches与emitted_rows不同；分组结果行数也不等于emitted_rows。"
+    },
+    {
+      "title": "证据强度",
+      "detail": "5条命中与调用减少来自一次真实模型观察；固定响应测试验证协议和执行，不验证模型准确率。改变模型、口径、数据或批次后仍须复核原文。"
+    }
+  ],
+  "evidence": [
+    {
+      "title": "真实模型四轮执行对照",
+      "path": "miniob-studio/verification/predicate-live-2026-12-11.json",
+      "description": "合成教学订单，真实observer/目录/Cascades与供应商调用。2026-12-11记录；本教学内容生成没有再次发起付费调用。",
+      "observed": {
+        "totalRows": 12,
+        "sqlCandidates": 9,
+        "consistent": true,
+        "runs": [
+          {
+            "key": "baseline",
+            "providerRows": 12,
+            "providerCalls": 12,
+            "cacheHits": 0,
+            "orders": 5,
+            "amountCents": 456900
+          },
+          {
+            "key": "optimized",
+            "providerRows": 9,
+            "providerCalls": 3,
+            "cacheHits": 0,
+            "orders": 5,
+            "amountCents": 456900
+          },
+          {
+            "key": "reversed",
+            "providerRows": 9,
+            "providerCalls": 1,
+            "cacheHits": 0,
+            "orders": 5,
+            "amountCents": 456900
+          },
+          {
+            "key": "cached",
+            "providerRows": 0,
+            "providerCalls": 0,
+            "cacheHits": 9,
+            "orders": 5,
+            "amountCents": 456900
+          }
+        ]
+      }
+    },
+    {
+      "title": "语义主链回归",
+      "path": "miniob-studio/verification/predicate-main-2026-12-11.txt",
+      "description": "索引边界、AND反写、LOB、LIMIT和失败恢复。"
+    },
+    {
+      "title": "31项内核合约",
+      "path": "miniob-studio/verification/predicate-contract-2026-12-11.txt",
+      "description": "12协议错误、8缓存边界、4聚合及7结构拒绝；确定响应服务检验执行契约，不是模型准确率。"
+    },
+    {
+      "title": "决策和硬额度回归",
+      "path": "miniob-studio/verification/predicate-decision-2026-12-11.txt",
+      "description": "真实物理顺序、refresh/零预算缓存、共享成本、行与调用硬上限、非法交换。"
+    },
+    {
+      "title": "目录SQL与正常重启",
+      "path": "miniob-studio/verification/predicate-catalog-2026-12-11.txt",
+      "description": "显式版本、草稿拒绝、库/版本缓存隔离、目录损坏明确失败。"
+    },
+    {
+      "title": "本页15例真实SQL验收",
+      "path": "miniob-studio/verification/predicate-guide-sql-2026-12-12.json",
+      "description": "每例在独立observer中执行；SELECT按SQLite参考与固定教学标签逐行核对，5个错误例检查拒绝，none例禁止供应商分类请求。"
+    }
+  ],
+  "classificationNote": "新增/改造/沿用描述该文件在本项目语义谓词功能中的职责；沿用表示复用已有模块，不代表该文件历史上从未因其他功能修改。"
+}

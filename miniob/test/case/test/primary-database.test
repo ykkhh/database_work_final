@@ -1,0 +1,54 @@
+-- echo default database and create database
+SHOW DATABASES;
+CREATE DATABASE course_demo;
+CREATE DATABASE `course_archive`;
+SHOW DATABASES;
+CREATE DATABASE course_demo;
+CREATE DATABASE sys;
+
+-- echo tables with the same name stay in their own databases
+CREATE TABLE scores (id INT);
+INSERT INTO scores VALUES (1);
+USE `course_demo`;
+SHOW TABLES;
+CREATE TABLE scores (id INT);
+INSERT INTO scores VALUES (2);
+SHOW TABLES;
+SELECT id FROM scores;
+USE sys;
+SELECT id FROM scores;
+
+-- echo failed selection and switching inside a transaction
+USE missing_db;
+SELECT id FROM scores;
+BEGIN;
+USE sys;
+USE course_demo;
+SELECT id FROM scores;
+COMMIT;
+USE course_demo;
+SELECT id FROM scores;
+USE course_archive;
+SHOW TABLES;
+
+-- echo database keywords remain usable as existing identifiers
+CREATE TABLE database (use INT);
+INSERT INTO database VALUES (3);
+SELECT use FROM database;
+
+-- echo drop removes a database with its data and protects sys
+CREATE DATABASE disposable_db;
+USE disposable_db;
+CREATE TABLE data_to_drop (id INT);
+INSERT INTO data_to_drop VALUES (7);
+DROP DATABASE disposable_db;
+USE sys;
+DROP DATABASE sys;
+DROP DATABASE disposable_db;
+USE disposable_db;
+SHOW DATABASES;
+CREATE DATABASE disposable_db;
+USE disposable_db;
+SHOW TABLES;
+USE sys;
+DROP DATABASE disposable_db;

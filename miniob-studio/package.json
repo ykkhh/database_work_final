@@ -1,0 +1,31 @@
+{
+  "name": "miniob-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "npm run guide:generate && vite build",
+    "guide:generate": "node tools/export-predicate-examples.mjs",
+    "start": "node server/index.js",
+    "semantic": "node server/semantic-provider.js",
+    "test:observer-concurrency": "node --test --test-concurrency=1 tests/concurrency-recovery.test.mjs tests/mvcc-update-vacuum.test.mjs tests/mvcc-foreign-keys.test.mjs"
+  },
+  "dependencies": {
+    "@codemirror/lang-sql": "^6.9.1",
+    "@codemirror/state": "^6.7.6",
+    "codemirror": "^6.0.2",
+    "echarts": "^6.1.0",
+    "lucide-vue-next": "^0.468.0",
+    "markdown-it": "^14.3.3",
+    "mysql2": "^3.14.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.0",
+    "vite": "^6.4.0"
+  }
+}
